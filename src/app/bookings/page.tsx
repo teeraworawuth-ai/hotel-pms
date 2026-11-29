@@ -501,7 +501,7 @@ const MOCK_BOOKINGS: BookingReportItem[] = [
 ];
 
 export default function BookingsPage() {
-  const [viewMode, setViewMode] = useState<"document" | "table">("document");
+  const [viewMode, setViewMode] = useState<"document" | "daily_summary" | "table">("document");
   const [dataSource, setDataSource] = useState<"mock" | "live">("mock");
   const [locationFilter, setLocationFilter] = useState<string>("ALL");
   const [statusFilter, setStatusFilter] = useState<string>("reserved");
@@ -935,8 +935,8 @@ export default function BookingsPage() {
               </button>
             </div>
 
-            {/* สลับมุมมอง เอกสาร A4 vs ตาราง */}
-            <div className="flex items-center bg-slate-100 p-1 rounded-xl border border-slate-200 text-xs font-bold">
+            {/* สลับมุมมอง เอกสาร A4 vs สรุปยอดจองรายวัน A4 vs ตาราง */}
+            <div className="flex items-center bg-slate-100 p-1 rounded-xl border border-slate-200 text-xs font-bold flex-wrap gap-1">
               <button
                 type="button"
                 onClick={() => setViewMode("document")}
@@ -946,7 +946,18 @@ export default function BookingsPage() {
                     : "text-slate-600 hover:text-slate-900"
                 }`}
               >
-                <span>📄 รูปแบบเอกสาร A4</span>
+                <span>📄 แยกตามวันเข้าพัก A4</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode("daily_summary")}
+                className={`px-3 py-1.5 rounded-lg transition-all flex items-center gap-1.5 ${
+                  viewMode === "daily_summary"
+                    ? "bg-indigo-600 text-white shadow-xs font-black"
+                    : "text-slate-600 hover:text-slate-900"
+                }`}
+              >
+                <span>📋 สรุปยอดจองรายวัน A4</span>
               </button>
               <button
                 type="button"
@@ -1492,6 +1503,157 @@ export default function BookingsPage() {
       )}
 
       {/* ================= มุมมองที่ 2: ตารางค้นหา (SEARCH & FILTER TABLE) ================= */}
+      {/* ================= โหมด 2: ใบรายงานสรุปยอดจองประจำวัน A4 (เรียงตามเลขที่จอง / วันที่ทำรายการจอง) ================= */}
+      {viewMode === "daily_summary" && (() => {
+        const sortedByRef = [...filteredBookings].sort((a, b) =>
+          a.bookingRef.localeCompare(b.bookingRef, "th")
+        );
+        const totalDepositSum = sortedByRef.reduce((s, b) => s + b.depositPaid, 0);
+        const totalRemainingSum = sortedByRef.reduce((s, b) => s + b.remainingBalance, 0);
+        const totalValueSum = sortedByRef.reduce((s, b) => s + b.totalPrice, 0);
+        return (
+          <div
+            id="a4-booking-sheet"
+            className="bg-white rounded-2xl shadow-lg border border-slate-300 p-4 sm:p-6 max-w-[1560px] mx-auto print:shadow-none print:border-none print:p-0 print:max-w-none print:w-full"
+          >
+            {/* หัวกระดาษเอกสาร */}
+            <div className="border-b-2 border-slate-800 pb-3 mb-4 flex flex-col sm:flex-row sm:items-end justify-between gap-2">
+              <div>
+                <div className="text-[10px] font-black tracking-widest text-indigo-700 uppercase">
+                  Hotel Property Management System • Daily Booking Summary Sheet
+                </div>
+                <h1 className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight">
+                  ใบรายงานสรุปยอดรับจองห้องพักประจำวัน (เรียงตามเลขที่จอง / วันที่รับจอง)
+                </h1>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  แสดงรายการจองเรียงตามลำดับเลขที่การจอง • สาขา:{" "}
+                  <span className="font-bold text-slate-900">
+                    {locationFilter === "ALL" ? "ทุกสถานที่ (ซอย 1, ซอย 2, ซามีญ่า)" : locationFilter}
+                  </span>
+                </p>
+              </div>
+              <div className="text-left sm:text-right text-[11px] text-slate-600 space-y-0.5">
+                <div>
+                  จำนวนรายการ: <span className="font-black text-slate-900">{sortedByRef.length} ห้อง</span>
+                </div>
+                <div>
+                  พิมพ์เมื่อ:{" "}
+                  <span className="font-bold text-slate-900">
+                    {new Date().toLocaleString("th-TH", { dateStyle: "medium", timeStyle: "short" })}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <div className="overflow-x-auto print:overflow-visible rounded-xl border border-slate-300">
+              <table className="w-full text-left border-collapse text-[10.5px]">
+                <thead className="bg-slate-800 text-white text-[10px] uppercase tracking-wider">
+                  <tr>
+                    <th className="py-2 px-1.5 text-center w-9">ลำดับ</th>
+                    <th className="py-2 px-2 text-center whitespace-nowrap">วันที่จอง</th>
+                    <th className="py-2 px-2 text-center whitespace-nowrap">เลขที่จอง</th>
+                    <th className="py-2 px-2 text-center">ห้อง / สาขา</th>
+                    <th className="py-2 px-2.5 min-w-[180px]">ข้อมูลลูกค้า</th>
+                    <th className="py-2 px-2 text-center whitespace-nowrap">วันเข้า - วันออก</th>
+                    <th className="py-2 px-2 text-center">ผู้รับจอง</th>
+                    <th className="py-2 px-2 text-right">ยอดรวม (฿)</th>
+                    <th className="py-2 px-2 text-right">มัดจำแล้ว (฿)</th>
+                    <th className="py-2 px-2 text-right">คงเหลือเก็บ (฿)</th>
+                    <th className="py-2 px-2.5 min-w-[140px]">หมายเหตุ</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200 bg-white">
+                  {sortedByRef.length === 0 ? (
+                    <tr>
+                      <td colSpan={11} className="py-10 text-center text-slate-400 font-bold">
+                        ไม่พบข้อมูลการจองตามเงื่อนไขที่เลือก
+                      </td>
+                    </tr>
+                  ) : (
+                    sortedByRef.map((item, idx) => (
+                      <tr key={item.id} className="hover:bg-slate-50/70">
+                        <td className="py-1.5 px-1.5 text-center font-bold text-slate-500">{idx + 1}</td>
+                        <td className="py-1.5 px-2 text-center font-bold text-slate-700 whitespace-nowrap">
+                          {item.bookedAtDateStr}
+                        </td>
+                        <td className="py-1.5 px-2 text-center whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={() => setSelectedVoucher(item)}
+                            className="font-mono font-black text-[10.5px] text-blue-700 hover:text-blue-900 bg-blue-50 border border-blue-200 rounded px-2 py-0.5 whitespace-nowrap cursor-pointer"
+                          >
+                            🔖 {item.bookingRef}
+                          </button>
+                        </td>
+                        <td className="py-1.5 px-2 text-center whitespace-nowrap">
+                          <span className="font-black text-slate-900">{item.roomNo}</span>{" "}
+                          <span className={`px-1 py-0.2 rounded text-[8.5px] font-black border ${getLocationBadgeStyle(item.location)}`}>
+                            {item.location}
+                          </span>
+                        </td>
+                        <td className="py-1.5 px-2.5">
+                          <div className="font-bold text-slate-900 leading-tight">{item.guestName}</div>
+                          <div className="text-[9.5px] text-blue-800 font-mono">{item.guestPhone}</div>
+                        </td>
+                        <td className="py-1.5 px-2 text-center whitespace-nowrap">
+                          <div className="font-bold text-slate-800">
+                            {formatBuddhistSlashDate(item.checkInDate)} → {formatBuddhistSlashDate(item.checkOutDate)}
+                          </div>
+                          <div className="text-[9.5px] text-emerald-700 font-semibold">
+                            {item.nights} คืน (เข้า {item.checkInTimeStr})
+                          </div>
+                        </td>
+                        <td className="py-1.5 px-2 text-center font-bold text-slate-700">{item.staffName}</td>
+                        <td className="py-1.5 px-2 text-right font-black text-slate-900 whitespace-nowrap">
+                          ฿{item.totalPrice.toLocaleString()}
+                        </td>
+                        <td className="py-1.5 px-2 text-right font-black text-emerald-700 whitespace-nowrap">
+                          ฿{item.depositPaid.toLocaleString()}
+                          {item.paymentMethod && (
+                            <div className="text-[8.5px] font-semibold text-emerald-600">{item.paymentMethod}</div>
+                          )}
+                        </td>
+                        <td className="py-1.5 px-2 text-right font-black text-amber-700 whitespace-nowrap">
+                          ฿{item.remainingBalance.toLocaleString()}
+                        </td>
+                        <td className="py-1.5 px-2.5 text-[9.5px] text-slate-600">{item.note || "-"}</td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+
+            {/* สรุปยอดรวมท้ายกระดาษ */}
+            <div className="mt-4 bg-slate-100 rounded-xl p-3 border border-slate-300 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+              <div className="font-black text-slate-800">
+                รวมรายการจองทั้งหมด: {sortedByRef.length} ห้อง
+              </div>
+              <div className="flex flex-wrap items-center gap-4">
+                <div>
+                  <span className="text-slate-500 font-bold mr-1">ยอดรับมัดจำแล้ว:</span>
+                  <span className="font-black text-emerald-700 text-sm">
+                    ฿{totalDepositSum.toLocaleString()}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-500 font-bold mr-1">ยอดรอเก็บหน้างาน:</span>
+                  <span className="font-black text-amber-700 text-sm">
+                    ฿{totalRemainingSum.toLocaleString()}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-500 font-bold mr-1">มูลค่ารวมทั้งสิ้น:</span>
+                  <span className="font-black text-slate-900 text-sm">
+                    ฿{totalValueSum.toLocaleString()}
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
       {viewMode === "table" && (
         <div className="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
           <div className="overflow-x-auto">
