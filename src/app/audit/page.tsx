@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { useSimulatedTime } from "@/contexts/SimulatedTimeContext";
 import { useShift } from "@/contexts/ShiftContext";
 import DailyReport from "./DailyReport";
+import CashConsolidationView from "./CashConsolidationView";
 import BookingAdvanceReportView from "./BookingAdvanceReportView";
 import GuestReport from "./GuestReport";
 import AnomalyReport from "./AnomalyReport";
@@ -11,10 +12,21 @@ import AnomalyHistory from "./AnomalyHistory";
 import HousekeepingOvertime from "./HousekeepingOvertime";
 import ActivityLogView from "./ActivityLogView";
 
+type AuditTab = "daily" | "consolidation" | "booking" | "guest" | "anomaly" | "history" | "activity_log";
+
+const SECONDARY_TABS: { id: AuditTab; label: string }[] = [
+  { id: "booking", label: "📅 รายงานการจอง" },
+  { id: "guest", label: "👤 รายงานผู้เข้าพัก" },
+  { id: "anomaly", label: "🚨 ความผิดปกติ" },
+  { id: "history", label: "✅ ประวัติการตรวจสอบ" },
+  { id: "activity_log", label: "📜 ประวัติการใช้งาน (Log 30 วัน)" },
+];
+
 export default function AuditPage() {
   const { getNow } = useSimulatedTime();
   const { getActiveBusinessDate } = useShift();
-  const [activeTab, setActiveTab] = useState<"daily" | "booking" | "guest" | "anomaly" | "history" | "activity_log">("daily");
+  const [activeTab, setActiveTab] = useState<AuditTab>("daily");
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   // ตั้งค่าเริ่มต้นเป็นเมื่อวาน (-1 = 24 พ.ย. 2569) เมื่อวันนี้ยังไม่มีการปิดกะ
   const [dateOffset, setDateOffset] = useState<number>(-1);
 
@@ -24,6 +36,7 @@ export default function AuditPage() {
       const tabParam = params.get("tab");
       if (
         tabParam === "daily" ||
+        tabParam === "consolidation" ||
         tabParam === "booking" ||
         tabParam === "activity_log" ||
         tabParam === "guest" ||
@@ -63,56 +76,71 @@ export default function AuditPage() {
         </a>
       </header>
 
-      {/* Tabs */}
-      <div className="no-print flex bg-white rounded-xl shadow-sm border border-slate-200 p-1 overflow-x-auto">
+      {/* Tabs (แบบที่ 1: 2 ปุ่มหลัก + 1 ดรอปดาวน์รายงานอื่นๆ) */}
+      <div className="no-print flex flex-wrap sm:flex-nowrap items-center gap-1.5 bg-white rounded-xl shadow-sm border border-slate-200 p-1.5 relative">
         <button
-          onClick={() => setActiveTab("daily")}
-          className={`flex-1 py-2.5 px-4 rounded-lg text-sm font-bold whitespace-nowrap transition-colors ${
-            activeTab === "daily" ? "bg-emerald-50 text-emerald-700" : "text-slate-600 hover:bg-slate-50"
+          onClick={() => {
+            setActiveTab("daily");
+            setMoreMenuOpen(false);
+          }}
+          className={`flex-1 py-2.5 px-4 rounded-lg text-sm font-bold whitespace-nowrap transition-colors cursor-pointer ${
+            activeTab === "daily" ? "bg-emerald-600 text-white shadow-xs" : "text-slate-700 hover:bg-slate-50"
           }`}
         >
           📊 รายงานเงินสดประจำวัน
         </button>
+
         <button
-          onClick={() => setActiveTab("booking")}
-          className={`flex-1 py-2.5 px-4 rounded-lg text-sm font-bold whitespace-nowrap transition-colors ${
-            activeTab === "booking" ? "bg-indigo-50 text-indigo-700" : "text-slate-600 hover:bg-slate-50"
+          onClick={() => {
+            setActiveTab("consolidation");
+            setMoreMenuOpen(false);
+          }}
+          className={`flex-1 py-2.5 px-4 rounded-lg text-sm font-bold whitespace-nowrap transition-colors cursor-pointer ${
+            activeTab === "consolidation" ? "bg-indigo-600 text-white shadow-xs" : "text-slate-700 hover:bg-slate-50"
           }`}
         >
-          📅 รายงานการจอง
+          💼 รวมเงินสด 3 สาขา &amp; ฝากธนาคาร
         </button>
-        <button
-          onClick={() => setActiveTab("guest")}
-          className={`flex-1 py-2.5 px-4 rounded-lg text-sm font-bold whitespace-nowrap transition-colors ${
-            activeTab === "guest" ? "bg-blue-50 text-blue-700" : "text-slate-600 hover:bg-slate-50"
-          }`}
-        >
-          👤 รายงานผู้เข้าพัก
-        </button>
-        <button
-          onClick={() => setActiveTab("anomaly")}
-          className={`flex-1 py-2.5 px-4 rounded-lg text-sm font-bold whitespace-nowrap transition-colors ${
-            activeTab === "anomaly" ? "bg-red-50 text-red-700" : "text-slate-600 hover:bg-slate-50"
-          }`}
-        >
-          🚨 ความผิดปกติ
-        </button>
-        <button
-          onClick={() => setActiveTab("history")}
-          className={`flex-1 py-2.5 px-4 rounded-lg text-sm font-bold whitespace-nowrap transition-colors ${
-            activeTab === "history" ? "bg-emerald-50 text-emerald-700" : "text-slate-600 hover:bg-slate-50"
-          }`}
-        >
-          ✅ ประวัติการตรวจสอบ
-        </button>
-        <button
-          onClick={() => setActiveTab("activity_log")}
-          className={`flex-1 py-2.5 px-4 rounded-lg text-sm font-bold whitespace-nowrap transition-colors ${
-            activeTab === "activity_log" ? "bg-indigo-50 text-indigo-700" : "text-slate-600 hover:bg-slate-50"
-          }`}
-        >
-          📜 ประวัติการใช้งาน (Log 30 วัน)
-        </button>
+
+        <div className="relative flex-1">
+          <button
+            type="button"
+            onClick={() => setMoreMenuOpen((o) => !o)}
+            className={`w-full py-2.5 px-4 rounded-lg text-sm font-bold whitespace-nowrap transition-colors flex items-center justify-center gap-1.5 cursor-pointer ${
+              SECONDARY_TABS.some((t) => t.id === activeTab)
+                ? "bg-slate-900 text-white shadow-xs"
+                : "bg-slate-100 text-slate-700 hover:bg-slate-200"
+            }`}
+          >
+            <span>
+              {SECONDARY_TABS.find((t) => t.id === activeTab)?.label || "📂 รายงาน & ตรวจสอบอื่นๆ"}
+            </span>
+            <span className="text-xs opacity-80">▾</span>
+          </button>
+
+          {moreMenuOpen && (
+            <div className="absolute right-0 mt-2 w-full sm:w-72 bg-white rounded-xl shadow-xl border border-slate-200 py-1.5 z-50">
+              {SECONDARY_TABS.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => {
+                    setActiveTab(item.id);
+                    setMoreMenuOpen(false);
+                  }}
+                  className={`w-full text-left px-4 py-2.5 text-sm font-bold transition-colors flex items-center justify-between cursor-pointer ${
+                    activeTab === item.id
+                      ? "bg-indigo-50 text-indigo-800"
+                      : "text-slate-700 hover:bg-slate-50"
+                  }`}
+                >
+                  <span>{item.label}</span>
+                  {activeTab === item.id && <span className="text-xs text-indigo-600">●</span>}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Date Dropdown (เฉพาะแท็บรายงานรายวัน) */}
@@ -154,6 +182,7 @@ export default function AuditPage() {
       {/* Content */}
       <div id="audit-page-content" className="mt-6 print:mt-0">
         {activeTab === "daily" && <DailyReport dateOffset={dateOffset} onChangeDateOffset={setDateOffset} />}
+        {activeTab === "consolidation" && <CashConsolidationView dateOffset={dateOffset} />}
         {activeTab === "booking" && <BookingAdvanceReportView dateOffset={dateOffset} />}
         {activeTab === "guest" && <GuestReport dateOffset={dateOffset} />}
         {activeTab === "anomaly" && <HousekeepingOvertime dateOffset={dateOffset} />}
