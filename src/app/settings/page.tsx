@@ -7,6 +7,8 @@ import { AVAILABLE_ICONS, renderIcon } from "../components/RoomIcons";
 import PosSettings from "@/app/components/PosSettings";
 import TuyaApiSettings from "@/app/components/TuyaApiSettings";
 import RatePlanSettings from "@/app/components/RatePlanSettings";
+import EarlyCheckinSettings from "@/app/components/EarlyCheckinSettings";
+import { PrimaryRoomType, inferPrimaryRoomType } from "@/lib/earlyCheckin";
 import { logActivity } from "@/lib/activityLog";
 
 type Room = {
@@ -27,7 +29,7 @@ type Room = {
 };
 
 export default function SettingsPage() {
-  const [activeTab, setActiveTab] = useState<'rooms' | 'pos' | 'tuya' | 'rate-plans' | 'extras' | 'staff'>('rate-plans');
+  const [activeTab, setActiveTab] = useState<'rooms' | 'pos' | 'tuya' | 'rate-plans' | 'extras' | 'staff' | 'early-checkin'>('rate-plans');
   const [canManageSystem, setCanManageSystem] = useState(true);
   const [canManageUsers, setCanManageUsers] = useState(true);
 
@@ -66,6 +68,8 @@ export default function SettingsPage() {
   const [roomOptionInput, setRoomOptionInput] = useState("");
   const [showRoomOptionDropdown, setShowRoomOptionDropdown] = useState(false);
   const [roomOptionsMap, setRoomOptionsMap] = useState<Record<string, string>>({});
+  const [roomMainTypesMap, setRoomMainTypesMap] = useState<Record<string, PrimaryRoomType>>({});
+  const [formMainType, setFormMainType] = useState<PrimaryRoomType>('เตียงเดี่ยว');
   const availableIcons = AVAILABLE_ICONS;
 
   // Form State
@@ -87,8 +91,8 @@ export default function SettingsPage() {
     if (typeof window !== "undefined") {
       const params = new URLSearchParams(window.location.search);
       const tabParam = params.get("tab");
-      if (tabParam === "rooms" || tabParam === "pos" || tabParam === "tuya" || tabParam === "rate-plans" || tabParam === "extras" || tabParam === "staff") {
-        setActiveTab(tabParam);
+      if (tabParam === "rooms" || tabParam === "pos" || tabParam === "tuya" || tabParam === "rate-plans" || tabParam === "extras" || tabParam === "staff" || tabParam === "early-checkin") {
+        setActiveTab(tabParam as any);
       }
     }
     fetchRooms();
@@ -101,10 +105,11 @@ export default function SettingsPage() {
     const { data: allSettings } = await supabase
       .from("system_settings")
       .select("key, value")
-      .in("key", ["locations_order", "room_types", "room_options", "room_icons_map", "room_options_map"]);
+      .in("key", ["locations_order", "room_types", "room_options", "room_icons_map", "room_options_map", "room_main_types"]);
       
     let settingsData = null;
     let loadedRoomTypes: string[] = [];
+    let loadedMainTypes: Record<string, PrimaryRoomType> = {};
     if (allSettings) {
       const locOrder = allSettings.find(s => s.key === "locations_order");
       if (locOrder) settingsData = locOrder;
@@ -123,6 +128,11 @@ export default function SettingsPage() {
       
       const rOptsMap = allSettings.find(s => s.key === "room_options_map")?.value;
       if (rOptsMap) setRoomOptionsMap(rOptsMap);
+
+      const rMainTypes = allSettings.find(s => s.key === "room_main_types")?.value;
+      if (rMainTypes && typeof rMainTypes === "object") {
+        loadedMainTypes = { ...rMainTypes };
+      }
     }
       
     // Fetch rooms ordered by their individual sort_order
@@ -152,6 +162,20 @@ export default function SettingsPage() {
         if (addedNewTypeFromRooms) {
           await supabase.from("system_settings").upsert({ key: "room_types", value: mergedTypesList }, { onConflict: "key" });
         }
+      }
+
+      // ตรวจสอบและเติมประเภทหลัก (Primary Room Type) ให้ห้องพักทั้งหมดโดยอัตโนมัติ
+      let mainTypesChanged = false;
+      const updatedMainTypes: Record<string, PrimaryRoomType> = { ...loadedMainTypes };
+      fetchedRooms.forEach((r: any) => {
+        if (!updatedMainTypes[r.id]) {
+          updatedMainTypes[r.id] = inferPrimaryRoomType(r.room_type);
+          mainTypesChanged = true;
+        }
+      });
+      setRoomMainTypesMap(updatedMainTypes);
+      if (mainTypesChanged) {
+        await supabase.from("system_settings").upsert({ key: "room_main_types", value: updatedMainTypes }, { onConflict: "key" });
       }
       
       // Apply location-based grouping/sorting if available
@@ -195,7 +219,8 @@ export default function SettingsPage() {
   function openModal(room: Room | null = null) {
     if (room) {
       setEditingRoom(room);
-        setRoomTypeInput(room.room_type);
+      setRoomTypeInput(room.room_type);
+      setFormMainType(roomMainTypesMap[room.id] || inferPrimaryRoomType(room.room_type));
       setRoomOptionInput(roomOptionsMap[room.id] || "");
       setFormIcons(roomIconsMap[room.id] || []);
       setFormData({
@@ -204,7 +229,7 @@ export default function SettingsPage() {
         room_type: room.room_type,
         price_night: room.price_night,
         price_temp: room.price_temp,
-          key_deposit: room.key_deposit || 200,
+        key_deposit: room.key_deposit || 200,
         location: room.location || "สถานที่หลัก",
         tuya_device_id: room.tuya_device_id || "",
         tuya_local_key: room.tuya_local_key || "",
@@ -213,14 +238,15 @@ export default function SettingsPage() {
       });
     } else {
       setEditingRoom(null);
-        setRoomTypeInput('เดี่ยว');
+      setRoomTypeInput('เดี่ยว');
+      setFormMainType('เตียงเดี่ยว');
       setFormData({
         room_no: "",
         floor: "1",
         room_type: "เดี่ยว",
         price_night: 750,
         price_temp: 350,
-      key_deposit: 200,
+        key_deposit: 200,
         location: "สถานที่หลัก",
         tuya_device_id: "",
         tuya_local_key: "",
@@ -239,6 +265,11 @@ export default function SettingsPage() {
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
+
+    if (!formMainType) {
+      alert("กรุณาระบุประเภทหลัก (เตียงเดี่ยว, เตียงคู่, หรือ บ้าน)");
+      return;
+    }
     
     const payload = {
       ...formData,
@@ -319,6 +350,10 @@ export default function SettingsPage() {
       if (trimmedRoomOption) newMap[savedRoomId] = trimmedRoomOption;
       else delete newMap[savedRoomId];
       await supabase.from("system_settings").upsert({ key: "room_options_map", value: newMap }, { onConflict: "key" });
+
+      const nextMainTypes = { ...roomMainTypesMap, [savedRoomId]: formMainType };
+      setRoomMainTypesMap(nextMainTypes);
+      await supabase.from("system_settings").upsert({ key: "room_main_types", value: nextMainTypes }, { onConflict: "key" });
     }
       closeModal();
       fetchRooms();
@@ -364,6 +399,12 @@ export default function SettingsPage() {
                 แผนราคา (Rate Plans)
               </button>
               <button 
+                onClick={() => setActiveTab('early-checkin')} 
+                className={`whitespace-nowrap px-6 py-2.5 rounded-lg font-bold text-sm transition-all ${activeTab === 'early-checkin' ? 'bg-white text-blue-600 shadow-sm' : 'text-slate-500 hover:text-slate-800'}`}
+              >
+                ⏱️ คิดค่า Early Check-in
+              </button>
+              <button 
                 onClick={() => setActiveTab('pos')} 
                 className={`whitespace-nowrap px-6 py-2.5 rounded-lg font-bold text-sm transition-all ${activeTab === 'pos' ? 'bg-white text-blue-600 shadow-sm' : 'text-slate-500 hover:text-slate-800'}`}
               >
@@ -394,9 +435,11 @@ export default function SettingsPage() {
         <TuyaApiSettings />
       ) : activeTab === 'rate-plans' ? (
         <RatePlanSettings />
-        ) : activeTab === 'staff' ? (
-          <StaffSettings />
-        ) : (
+      ) : activeTab === 'early-checkin' ? (
+        <EarlyCheckinSettings />
+      ) : activeTab === 'staff' ? (
+        <StaffSettings />
+      ) : (
         <>
           <div className="flex flex-col sm:flex-row gap-4 mb-4">
             <button
@@ -474,7 +517,22 @@ export default function SettingsPage() {
               <div className="flex flex-col gap-2 flex-1 text-sm">
                 <div className="flex justify-between items-center pb-2 border-b border-slate-50">
                   <span className="text-slate-500">ประเภทห้อง</span>
-                  <span className="font-bold text-slate-700 bg-slate-100 px-2 py-0.5 rounded-full text-[11px]">{room.room_type || "ไม่ระบุ"}</span>
+                  <div className="flex items-center gap-1.5 flex-wrap justify-end">
+                    {(() => {
+                      const pType = roomMainTypesMap[room.id] || inferPrimaryRoomType(room.room_type);
+                      const badgeCls = pType === 'บ้าน'
+                        ? 'bg-emerald-100 text-emerald-800 border-emerald-200'
+                        : pType === 'เตียงคู่'
+                        ? 'bg-purple-100 text-purple-800 border-purple-200'
+                        : 'bg-blue-100 text-blue-800 border-blue-200';
+                      return (
+                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${badgeCls}`}>
+                          {pType}
+                        </span>
+                      );
+                    })()}
+                    <span className="font-bold text-slate-700 bg-slate-100 px-2 py-0.5 rounded-full text-[11px]">{room.room_type || "ไม่ระบุ"}</span>
+                  </div>
                 </div>
                 <div className="flex justify-between items-center pb-2 border-b border-slate-50">
                   <span className="text-slate-500">สถานที่</span>
@@ -544,100 +602,55 @@ export default function SettingsPage() {
                   </div>
                 </div>
                 
-                <div className="mb-3 grid grid-cols-2 gap-3">
-<div className="relative">
-                  <label className="block text-xs font-semibold text-slate-500 mb-1">ประเภทห้อง (Room Type) *</label>
-                  <div className="relative">
-                    <input 
-                      type="text" required
-                      value={roomTypeInput} 
-                      onChange={e => {
-                        setRoomTypeInput(e.target.value);
-                        setFormData({...formData, room_type: e.target.value});
-                        setShowRoomTypeDropdown(true);
-                      }}
-                      onFocus={() => setShowRoomTypeDropdown(true)}
-                      onBlur={() => setTimeout(() => setShowRoomTypeDropdown(false), 200)}
-                      className="w-full p-2.5 bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/50"
-                      placeholder="พิมพ์ประเภทห้อง หรือเลือกจากรายการ"
-                    />
-                    {showRoomTypeDropdown && (
-                      <div className="absolute z-10 w-full mt-1 bg-white border border-slate-200 rounded-lg shadow-lg max-h-48 overflow-y-auto">
-                        {savedRoomTypes.filter(rt => rt.toLowerCase().includes(roomTypeInput.toLowerCase())).map((rt, idx) => (
-                          <div key={idx} className="flex justify-between items-center px-4 py-2 hover:bg-slate-50 cursor-pointer">
-                            <span 
-                              className="flex-1"
-                              onClick={() => {
-                                setRoomTypeInput(rt);
-                                setFormData({...formData, room_type: rt});
-                                setShowRoomTypeDropdown(false);
-                              }}
-                            >
-                              {rt}
-                            </span>
-                            <button 
-                              type="button"
-                              onClick={async (e) => {
-                                e.stopPropagation();
-                                const { data: usedRooms } = await supabase.from('rooms').select('id').eq('room_type', rt);
-                                if (usedRooms && usedRooms.length > 0) {
-                                  if (usedRooms.length === 1) alert("ไม่สามารถลบได้! โปรดลบห้องนี้ หรือเปลี่ยนประเภทห้องก่อน");
-                                  else alert("ไม่สามารถลบได้! มีการใช้ประเภทห้องนี้อยู่ โปรดลบหรือเปลี่ยนประเภทของห้องที่เกี่ยวข้องก่อน");
-                                  return;
-                                }
-                                const newList = savedRoomTypes.filter(t => t !== rt);
-                                setSavedRoomTypes(newList);
-                                await supabase.from('system_settings').upsert({ key: 'room_types', value: newList });
-                              }}
-                              className="text-red-400 hover:text-red-600 p-1 rounded-md hover:bg-red-50"
-                            >
-                              🗑️
-                            </button>
-                          </div>
-                        ))}
-                        {roomTypeInput && !savedRoomTypes.includes(roomTypeInput) && (
-                          <div 
-                            className="px-4 py-2 text-blue-600 font-semibold hover:bg-blue-50 cursor-pointer"
-                            onClick={async () => {
-                              const newList = [...savedRoomTypes, roomTypeInput];
-                              setSavedRoomTypes(newList);
-                              await supabase.from('system_settings').upsert({ key: 'room_types', value: newList });
-                              setFormData({...formData, room_type: roomTypeInput});
-                              setShowRoomTypeDropdown(false);
-                            }}
-                          >
-                            + เพิ่ม "{roomTypeInput}" เป็นประเภทใหม่
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  
-</div>
+                <div className="mb-3 grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">
+                      ประเภทหลัก (Primary Room Type) *
+                    </label>
+                    <select
+                      required
+                      value={formMainType}
+                      onChange={(e) => setFormMainType(e.target.value as PrimaryRoomType)}
+                      className="w-full p-2.5 bg-white border border-slate-200 rounded-lg font-bold text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500/50"
+                    >
+                      <option value="เตียงเดี่ยว">🛏️ เตียงเดี่ยว</option>
+                      <option value="เตียงคู่">👥 เตียงคู่</option>
+                      <option value="บ้าน">🏡 บ้าน</option>
+                    </select>
+                    <p className="text-[10px] text-slate-400 mt-1">
+                      ใช้จัดกลุ่มราคาและคำนวณ Early Check-in อัตโนมัติ
+                    </p>
                   </div>
-                    
+
+                  <div className="relative">
+                    <label className="block text-xs font-semibold text-slate-500 mb-1">ประเภทห้อง (Room Type) *</label>
                     <div className="relative">
-                      <label className="block text-xs font-semibold text-slate-500 mb-1">ออปชัน (Option)</label>
                       <input 
-                        type="text" 
-                        value={roomOptionInput} 
+                        type="text" required
+                        value={roomTypeInput} 
                         onChange={e => {
-                          setRoomOptionInput(e.target.value);
-                          setShowRoomOptionDropdown(true);
+                          const val = e.target.value;
+                          setRoomTypeInput(val);
+                          setFormData({...formData, room_type: val});
+                          setFormMainType(inferPrimaryRoomType(val));
+                          setShowRoomTypeDropdown(true);
                         }}
-                        onFocus={() => setShowRoomOptionDropdown(true)}
-                        onBlur={() => setTimeout(() => setShowRoomOptionDropdown(false), 200)}
+                        onFocus={() => setShowRoomTypeDropdown(true)}
+                        onBlur={() => setTimeout(() => setShowRoomTypeDropdown(false), 200)}
                         className="w-full p-2.5 bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/50"
-                        placeholder="เตียงเสริม, วิวสวน..."
+                        placeholder="พิมพ์ประเภทห้อง หรือเลือกจากรายการ"
                       />
-                      {showRoomOptionDropdown && (
+                      {showRoomTypeDropdown && (
                         <div className="absolute z-10 w-full mt-1 bg-white border border-slate-200 rounded-lg shadow-lg max-h-48 overflow-y-auto">
-                          {savedRoomOptions.filter(rt => rt.toLowerCase().includes(roomOptionInput.toLowerCase())).map((rt, idx) => (
+                          {savedRoomTypes.filter(rt => rt.toLowerCase().includes(roomTypeInput.toLowerCase())).map((rt, idx) => (
                             <div key={idx} className="flex justify-between items-center px-4 py-2 hover:bg-slate-50 cursor-pointer">
                               <span 
                                 className="flex-1"
                                 onClick={() => {
-                                  setRoomOptionInput(rt);
-                                  setShowRoomOptionDropdown(false);
+                                  setRoomTypeInput(rt);
+                                  setFormData({...formData, room_type: rt});
+                                  setFormMainType(inferPrimaryRoomType(rt));
+                                  setShowRoomTypeDropdown(false);
                                 }}
                               >
                                 {rt}
@@ -646,9 +659,15 @@ export default function SettingsPage() {
                                 type="button"
                                 onClick={async (e) => {
                                   e.stopPropagation();
-                                  const newList = savedRoomOptions.filter(t => t !== rt);
-                                  setSavedRoomOptions(newList);
-                                  await supabase.from('system_settings').upsert({ key: 'room_options', value: newList });
+                                  const { data: usedRooms } = await supabase.from('rooms').select('id').eq('room_type', rt);
+                                  if (usedRooms && usedRooms.length > 0) {
+                                    if (usedRooms.length === 1) alert("ไม่สามารถลบได้! โปรดลบห้องนี้ หรือเปลี่ยนประเภทห้องก่อน");
+                                    else alert("ไม่สามารถลบได้! มีการใช้ประเภทห้องนี้อยู่ โปรดลบหรือเปลี่ยนประเภทของห้องที่เกี่ยวข้องก่อน");
+                                    return;
+                                  }
+                                  const newList = savedRoomTypes.filter(t => t !== rt);
+                                  setSavedRoomTypes(newList);
+                                  await supabase.from('system_settings').upsert({ key: 'room_types', value: newList });
                                 }}
                                 className="text-red-400 hover:text-red-600 p-1 rounded-md hover:bg-red-50"
                               >
@@ -656,24 +675,87 @@ export default function SettingsPage() {
                               </button>
                             </div>
                           ))}
-                          {roomOptionInput && !savedRoomOptions.includes(roomOptionInput) && (
+                          {roomTypeInput && !savedRoomTypes.includes(roomTypeInput) && (
                             <div 
                               className="px-4 py-2 text-blue-600 font-semibold hover:bg-blue-50 cursor-pointer"
                               onClick={async () => {
-                                const newList = [...savedRoomOptions, roomOptionInput];
-                                setSavedRoomOptions(newList);
-                                await supabase.from('system_settings').upsert({ key: 'room_options', value: newList });
-                                setRoomOptionInput(roomOptionInput);
-                                setShowRoomOptionDropdown(false);
+                                const newList = [...savedRoomTypes, roomTypeInput];
+                                setSavedRoomTypes(newList);
+                                await supabase.from('system_settings').upsert({ key: 'room_types', value: newList });
+                                setFormData({...formData, room_type: roomTypeInput});
+                                setFormMainType(inferPrimaryRoomType(roomTypeInput));
+                                setShowRoomTypeDropdown(false);
                               }}
                             >
-                              + เพิ่ม "{roomOptionInput}" เป็นออปชันใหม่
+                              + เพิ่ม "{roomTypeInput}" เป็นประเภทใหม่
                             </div>
                           )}
                         </div>
                       )}
                     </div>
                   </div>
+                </div>
+
+                <div className="mb-3">
+                  <div className="relative">
+                    <label className="block text-xs font-semibold text-slate-500 mb-1">ออปชัน (Option)</label>
+                    <input 
+                      type="text" 
+                      value={roomOptionInput} 
+                      onChange={e => {
+                        setRoomOptionInput(e.target.value);
+                        setShowRoomOptionDropdown(true);
+                      }}
+                      onFocus={() => setShowRoomOptionDropdown(true)}
+                      onBlur={() => setTimeout(() => setShowRoomOptionDropdown(false), 200)}
+                      className="w-full p-2.5 bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/50"
+                      placeholder="เตียงเสริม, วิวสวน..."
+                    />
+                    {showRoomOptionDropdown && (
+                      <div className="absolute z-10 w-full mt-1 bg-white border border-slate-200 rounded-lg shadow-lg max-h-48 overflow-y-auto">
+                        {savedRoomOptions.filter(rt => rt.toLowerCase().includes(roomOptionInput.toLowerCase())).map((rt, idx) => (
+                          <div key={idx} className="flex justify-between items-center px-4 py-2 hover:bg-slate-50 cursor-pointer">
+                            <span 
+                              className="flex-1"
+                              onClick={() => {
+                                setRoomOptionInput(rt);
+                                setShowRoomOptionDropdown(false);
+                              }}
+                            >
+                              {rt}
+                            </span>
+                            <button 
+                              type="button"
+                              onClick={async (e) => {
+                                e.stopPropagation();
+                                const newList = savedRoomOptions.filter(t => t !== rt);
+                                setSavedRoomOptions(newList);
+                                await supabase.from('system_settings').upsert({ key: 'room_options', value: newList });
+                              }}
+                              className="text-red-400 hover:text-red-600 p-1 rounded-md hover:bg-red-50"
+                            >
+                              🗑️
+                            </button>
+                          </div>
+                        ))}
+                        {roomOptionInput && !savedRoomOptions.includes(roomOptionInput) && (
+                          <div 
+                            className="px-4 py-2 text-blue-600 font-semibold hover:bg-blue-50 cursor-pointer"
+                            onClick={async () => {
+                              const newList = [...savedRoomOptions, roomOptionInput];
+                              setSavedRoomOptions(newList);
+                              await supabase.from('system_settings').upsert({ key: 'room_options', value: newList });
+                              setRoomOptionInput(roomOptionInput);
+                              setShowRoomOptionDropdown(false);
+                            }}
+                          >
+                            + เพิ่ม "{roomOptionInput}" เป็นออปชันใหม่
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
 
                 {formData.room_type && (
                   <div className="mb-3 p-3 bg-slate-50 border border-slate-200 rounded-lg">

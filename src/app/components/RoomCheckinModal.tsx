@@ -12,6 +12,15 @@ import TransferTimePicker from "./TransferTimePicker";
 import { useShift } from "@/contexts/ShiftContext";
 import { logActivity, fetchActivityLogs, ActivityLogEntry, ACTIVITY_ACTION_LABELS } from "@/lib/activityLog";
 import SignaturePad, { SignaturePadHandle } from "./SignaturePad";
+import {
+  PrimaryRoomType,
+  EarlyCheckinRates,
+  EarlyCheckinBandConfig,
+  DEFAULT_EARLY_CHECKIN_RATES,
+  getCurrentEarlyCheckinBand,
+  calculateEarlyCheckinFee,
+  inferPrimaryRoomType,
+} from "@/lib/earlyCheckin";
 
 
 export type RatePlan = {
@@ -73,6 +82,9 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
   const [pendingCheckInAfterPhone, setPendingCheckInAfterPhone] = useState<{ isReservationForToday: boolean } | null>(null);
   const phoneInputRef = useRef<HTMLInputElement>(null);
   const submitLockRef = useRef(false);
+  const paymentSectionRef = useRef<HTMLDivElement>(null);
+  const receivedCashInputRef = useRef<HTMLInputElement>(null);
+  const payCashInputRef = useRef<HTMLInputElement>(null);
   const [extrasManagerUnlocked, setExtrasManagerUnlocked] = useState(false);
   const [extrasManagerName, setExtrasManagerName] = useState('');
   const [extrasEditNote, setExtrasEditNote] = useState('');
@@ -162,6 +174,8 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
   // Fetch Base Data on Mount
     const [yieldRules, setYieldRules] = useState<any>(null);
     const [availablePercent, setAvailablePercent] = useState(100);
+    const [earlyCheckinRates, setEarlyCheckinRates] = useState<EarlyCheckinRates>(DEFAULT_EARLY_CHECKIN_RATES);
+    const [roomMainTypesMap, setRoomMainTypesMap] = useState<Record<string, PrimaryRoomType>>({});
 
     useEffect(() => {
       const fetchBaseData = async () => {
@@ -169,11 +183,13 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
         const { data: plans } = await supabase.from('rate_plans').select('id, name').order('created_at', { ascending: true });
         if (plans) setRatePlans(plans);
 
-        // 2. Fetch Global Yield Rules, Bank Accounts & Short-Stay Temp Prices
-        const [rulesRes, bankRes, tempPricesRes] = await Promise.all([
+        // 2. Fetch Global Yield Rules, Bank Accounts, Short-Stay Temp Prices, Early Check-in Rates & Room Main Types
+        const [rulesRes, bankRes, tempPricesRes, earlyRatesRes, mainTypesRes] = await Promise.all([
           supabase.from('system_settings').select('value').eq('key', 'yield_management_rules').maybeSingle(),
           supabase.from('system_settings').select('value').eq('key', 'bank_accounts').maybeSingle(),
-          supabase.from('system_settings').select('value').eq('key', 'rate_plan_temp_prices').maybeSingle()
+          supabase.from('system_settings').select('value').eq('key', 'rate_plan_temp_prices').maybeSingle(),
+          supabase.from('system_settings').select('value').eq('key', 'early_checkin_rates').maybeSingle(),
+          supabase.from('system_settings').select('value').eq('key', 'room_main_types').maybeSingle(),
         ]);
         if (rulesRes.data && rulesRes.data.value) setYieldRules(rulesRes.data.value);
         if (bankRes.data && Array.isArray(bankRes.data.value) && bankRes.data.value.length > 0) {
@@ -182,6 +198,12 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
         }
         if (tempPricesRes.data && tempPricesRes.data.value) {
           setRatePlanTempPrices(tempPricesRes.data.value as Record<string, Record<string, number>>);
+        }
+        if (earlyRatesRes.data && earlyRatesRes.data.value) {
+          setEarlyCheckinRates({ ...DEFAULT_EARLY_CHECKIN_RATES, ...earlyRatesRes.data.value });
+        }
+        if (mainTypesRes.data && mainTypesRes.data.value) {
+          setRoomMainTypesMap(mainTypesRes.data.value as Record<string, PrimaryRoomType>);
         }
 
         // 3. Fetch Occupancy
@@ -988,6 +1010,56 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
   }, 0));
   const remainingBalance = totalToPay - totalPaid;
 
+  const focusPaymentInput = () => {
+    paymentSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    setTimeout(() => {
+      if (isSplitPayment) {
+        payCashInputRef.current?.focus();
+        payCashInputRef.current?.select();
+      } else if (paymentMethod === 'cash') {
+        receivedCashInputRef.current?.focus();
+        receivedCashInputRef.current?.select();
+      } else {
+        paymentSectionRef.current?.focus();
+      }
+    }, 150);
+  };
+
+  // ตรวจสอบยอดชำระสำหรับการเช็คอินใหม่ (Fresh Check-in)
+  let currentEnteredPayment = 0;
+  if (isSplitPayment) {
+    currentEnteredPayment = (Number(payCash) || 0) + (Number(payTransfer) || 0) + (Number(payCredit) || 0);
+  } else {
+    if (paymentMethod === 'cash') {
+      currentEnteredPayment = receivedCash !== '' ? Number(receivedCash) : totalToPay;
+    } else if (paymentMethod === 'transfer' || paymentMethod === 'credit') {
+      currentEnteredPayment = totalToPay;
+    } else if (paymentMethod === 'none') {
+      currentEnteredPayment = 0;
+    }
+  }
+
+  // หากเป็นการเช็คอินเข้าพักจริงวันนี้ (ไม่ใช่แค่จองล่วงหน้า) ต้องชำระเงินเต็มจำนวน
+  const isActualCheckin = dateOffset === 0;
+  const isFreshUnderpaid = isActualCheckin && !isExistingBooking && (currentEnteredPayment < totalToPay);
+  const freshShortage = Math.max(0, totalToPay - currentEnteredPayment);
+
+  // ตรวจสอบยอดชำระสำหรับห้องที่จองไว้แล้วต้องการเช็คอินเข้าพัก (room.status === 'reserved')
+  let currentReservedPaymentEntered = 0;
+  if (isSplitPayment) {
+    currentReservedPaymentEntered = (Number(payCash) || 0) + (Number(payTransfer) || 0) + (Number(payCredit) || 0);
+  } else {
+    if (paymentMethod === 'cash') {
+      currentReservedPaymentEntered = receivedCash !== '' ? Number(receivedCash) : remainingBalance;
+    } else if (paymentMethod === 'transfer' || paymentMethod === 'credit') {
+      currentReservedPaymentEntered = remainingBalance;
+    } else if (paymentMethod === 'none') {
+      currentReservedPaymentEntered = 0;
+    }
+  }
+  const isReservedUnderpaid = (room.status === 'reserved') && (remainingBalance > 0) && (currentReservedPaymentEntered < remainingBalance);
+  const reservedShortage = Math.max(0, remainingBalance - currentReservedPaymentEntered);
+
   // ตรวจสอบว่ารายการอยู่ในวันธุรกิจที่ปิดวัน (Close Day) ไปแล้วหรือไม่ (ตัดรอบ 06:45 น.)
   const getTxBizDateStr = (iso: string) => {
     const d = new Date(iso);
@@ -1386,10 +1458,65 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
     const totalMinutes = currentHour * 60 + currentMinute;
     if (totalMinutes < 6 * 60 + 45 && !isNewDayStartedEarly) { // 00:00 ถึง 06:44 (กรณีที่ยังไม่ปิดกะสุดท้ายเริ่มวันใหม่)
       timeBand = 'late_night';
-    } else if (totalMinutes < 9 * 60 + 45) { // 06:45 ถึง 09:44 (หรือ 05:30-06:44 หลังเปิดกะวันใหม่แล้ว)
+    } else if (totalMinutes >= 6 * 60 + 45 && totalMinutes <= 10 * 60 + 44) { // 06:45 ถึง 10:44:59 (ช่วง Early Check-in 5 ช่วงเวลา)
       timeBand = 'early_in';
     }
   }
+
+  // ประเภทหลักของห้องพัก (เตียงเดี่ยว | เตียงคู่ | บ้าน)
+  const roomPrimaryType: PrimaryRoomType = roomMainTypesMap[room.id] || inferPrimaryRoomType(room.room_type);
+  // ช่วงเวลา Early Check-in (06:45:00 - 10:44:59 น.)
+  const earlyCheckinBand = (dateOffset === 0) ? getCurrentEarlyCheckinBand(now) : null;
+  const earlyCheckinFee = earlyCheckinBand ? calculateEarlyCheckinFee(earlyCheckinBand, roomPrimaryType, earlyCheckinRates) : 0;
+
+  // ซิงค์ค่าบริการ Early Check-in อัตโนมัติ:
+  // - หากเป็นการจองล่วงหน้า (dateOffset > 0): ตัดออกโดยอัตโนมัติ
+  // - หากเช็คอินจริงในเวลา 06:45 - 10:44 น.: เพิ่มเข้าบิลอัตโนมัติ
+  useEffect(() => {
+    if (room.status === 'occupied') return;
+
+    const isReservation = dateOffset > 0;
+    if (isReservation) {
+      setDailyExtras(prev => prev.filter(e => !e.isEarlyCheckin && e.id !== 'early_checkin_fee'));
+      return;
+    }
+
+    if (dateOffset === 0 && (activeTab === 'overnight' || activeTab === 'short_stay' || room.status === 'reserved')) {
+      if (earlyCheckinBand && earlyCheckinFee > 0) {
+        setDailyExtras(prev => {
+          const existingIdx = prev.findIndex(e => e.isEarlyCheckin || e.id === 'early_checkin_fee');
+          const extraItem = {
+            id: 'early_checkin_fee',
+            name: `ค่าเช็คอินก่อนเวลา (${earlyCheckinBand.timeRange})`,
+            price: earlyCheckinFee,
+            qty: 1,
+            isPerNight: false,
+            amount: earlyCheckinFee,
+            isEarlyCheckin: true,
+          };
+          if (existingIdx >= 0) {
+            if (prev[existingIdx].price === earlyCheckinFee && prev[existingIdx].name === extraItem.name) {
+              return prev;
+            }
+            const next = [...prev];
+            next[existingIdx] = extraItem;
+            return next;
+          } else {
+            return [extraItem, ...prev];
+          }
+        });
+      } else {
+        // อยู่นอกช่วง 06:45 - 10:44
+        setDailyExtras(prev => {
+          const found = prev.find(e => (e.isEarlyCheckin || e.id === 'early_checkin_fee') && !e.isSaved);
+          if (found) {
+            return prev.filter(e => e !== found);
+          }
+          return prev;
+        });
+      }
+    }
+  }, [activeTab, dateOffset, earlyCheckinBand?.key, earlyCheckinFee, room.status]);
 
   const getNextNoon = (startDate: Date, nightsCount: number) => {
     const d = new Date(startDate);
@@ -1444,6 +1571,15 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
       const cashCheck = isSplitPayment ? (Number(payCash) || 0) : (paymentMethod === 'cash' ? totalToPay : 0);
       if (cashCheck > 0) {
         alert(`ไม่สามารถรับ "เงินสด" ข้ามสถานที่ได้ (คุณเปิดกะอยู่ที่ "${shiftLocation}" แต่ห้องพักอยู่ที่ "${roomLocation}")\n\nกรุณาเลือกวิธีชำระเป็น "โอนเงิน", "บัตรเครดิต" หรือ "จ่ายหน้างาน" เท่านั้น`);
+        return;
+      }
+    }
+
+    // ตรวจสอบการชำระเงินเต็มจำนวนสำหรับการเช็คอินจริง (ยกเว้นการจอง)
+    if (!effectiveIsReservationForToday && dateOffset === 0) {
+      if (isFreshUnderpaid) {
+        alert(`⚠️ ไม่สามารถเช็คอินได้: ยังชำระเงินไม่ครบถ้วน\n\nยอดที่ต้องชำระ: ฿${totalToPay.toLocaleString()}\nยอดที่รับมา: ฿${currentEnteredPayment.toLocaleString()}\nยังค้างชำระ: ฿${freshShortage.toLocaleString()}\n\nกรุณาเรียกเก็บเงินให้ครบถ้วนก่อนทำการเช็คอิน`);
+        focusPaymentInput();
         return;
       }
     }
@@ -2564,6 +2700,14 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
       setBookingMeta(updatedMeta);
     }
 
+    // ตรวจสอบการชำระเงินเต็มจำนวนสำหรับห้องที่จองไว้
+    if (isReservedUnderpaid) {
+      alert(`⚠️ ไม่สามารถเช็คอินได้: ยังมียอดค้างชำระ ฿${reservedShortage.toLocaleString()}\n\nกรุณาเลือกช่องทางชำระเงินและเรียกเก็บเงินส่วนที่ค้างชำระให้ครบถ้วนก่อนทำการเช็คอิน`);
+      setLoading(false);
+      focusPaymentInput();
+      return;
+    }
+
     const cash = Number(payCash) || 0;
     const transfer = Number(payTransfer) || 0;
     const credit = Number(payCredit) || 0;
@@ -3502,9 +3646,30 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
                   </p>
                 </div>
               )}
-              {timeBand === 'early_in' && activeTab === 'overnight' && (
-                <div className="bg-amber-50 border border-amber-200 text-amber-800 p-2.5 rounded-xl text-xs font-medium">
-                  ⚠️ <b>เตือน:</b> เข้าพักก่อนเวลา (06:45-09:44) ต้องเรียกเก็บเงินค่าเข้าพักก่อนเวลาเพิ่มเติม (ราคาชั่วคราว + ราคาปกติ)
+              {earlyCheckinBand && (activeTab === 'overnight' || activeTab === 'short_stay' || room.status === 'reserved') && (
+                <div className="bg-gradient-to-r from-amber-50 to-amber-100/70 border-2 border-amber-400 text-amber-950 p-3.5 rounded-2xl text-xs shadow-xs space-y-2 animate-in fade-in duration-300">
+                  <div className="flex items-center justify-between font-black text-amber-900">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-base">⏱️</span>
+                      <span className="text-sm font-black">แจ้งเตือนคิดค่าบริการ Early Check-in อัตโนมัติ</span>
+                    </div>
+                    <span className="bg-amber-500 text-white text-[11px] font-black px-2.5 py-0.5 rounded-full shadow-2xs">
+                      {earlyCheckinBand.timeRange}
+                    </span>
+                  </div>
+                  <div className="text-[11px] leading-relaxed text-amber-900/90 space-y-1">
+                    <p>
+                      • เช็คอินช่วงเวลา <b>{earlyCheckinBand.timeRange} น.</b> สำหรับห้องประเภทหลัก <b>{roomPrimaryType}</b>
+                    </p>
+                    <p className="font-bold text-amber-950 bg-amber-200/50 p-2 rounded-xl border border-amber-300/60">
+                      📢 ระบบเพิ่มค่าบริการเข้าพักก่อนเวลา <span className="text-sm text-red-600 font-black">+฿{earlyCheckinFee.toLocaleString()}</span> ลงในบิลอัตโนมัติ <u className="underline decoration-red-500 font-black decoration-2">(ซึ่งยังไม่รวมค่าห้องพักของวันนั้น)</u>
+                    </p>
+                    {dateOffset === 0 && (
+                      <p className="text-[10px] text-amber-800 italic">
+                        💡 หากเป็นการจองล่วงหน้า (ยังไม่เข้าพัก) หรือกดปุ่ม "จองไว้ก่อน" ด้านล่าง ระบบจะยกเลิกการคิดค่าบริการนี้โดยอัตโนมัติ
+                      </p>
+                    )}
+                  </div>
                 </div>
               )}
 
@@ -4950,7 +5115,7 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
 
               {/* วิธีชำระเงิน (Quick Payment Method Selector) */}
               {room.status !== 'occupied' && (
-                <div className="pt-1">
+                <div ref={paymentSectionRef} className="pt-1">
                   <div className="flex justify-between items-center mb-1.5">
                     <label className="text-xs font-bold text-slate-600">วิธีชำระเงิน</label>
                     <button 
@@ -5021,6 +5186,7 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
                           <span className="text-slate-600 font-medium">รับเงินสดมา:</span>
                           <div className="flex items-center gap-2">
                             <input 
+                              ref={receivedCashInputRef}
                               type="number"
                               value={receivedCash}
                               onChange={e => setReceivedCash(e.target.value === '' ? '' : Number(e.target.value))}
@@ -5085,6 +5251,7 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
                       <div className="flex items-center gap-2">
                         <span className="w-14 font-bold text-slate-600">💵 เงินสด:</span>
                         <input 
+                          ref={payCashInputRef}
                           type="number" 
                           value={isCrossLocation ? '' : payCash} 
                           disabled={isCrossLocation}
@@ -5201,10 +5368,30 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
                     </div>
 
                     {dailyExtras.length > 0 && (
-                      <div className="pt-1 border-t border-slate-200/70 flex justify-between items-center text-xs">
-                        <span className="text-slate-500">บริการเสริม</span>
-                        <span className="font-bold text-slate-800">+฿{getTotalExtrasAmount().toLocaleString()}</span>
-                      </div>
+                      (() => {
+                        const earlyItem = dailyExtras.find(e => e.isEarlyCheckin || e.id === 'early_checkin_fee');
+                        const otherExtras = dailyExtras.filter(e => !e.isEarlyCheckin && e.id !== 'early_checkin_fee');
+                        const otherExtrasTotal = otherExtras.reduce((sum, ext) => sum + extraLineTotal(ext), 0);
+
+                        return (
+                          <>
+                            {earlyItem && (
+                              <div className="pt-1.5 border-t border-amber-200 flex justify-between items-center text-xs text-amber-900 font-bold bg-amber-50/70 px-1.5 py-0.5 rounded">
+                                <span className="flex items-center gap-1">
+                                  <span>⏱️</span> Early Check-in:
+                                </span>
+                                <span className="font-black text-amber-950">+฿{extraLineTotal(earlyItem).toLocaleString()}</span>
+                              </div>
+                            )}
+                            {otherExtras.length > 0 && (
+                              <div className="pt-1 border-t border-slate-200/70 flex justify-between items-center text-xs">
+                                <span className="text-slate-500">บริการเสริม</span>
+                                <span className="font-bold text-slate-800">+฿{otherExtrasTotal.toLocaleString()}</span>
+                              </div>
+                            )}
+                          </>
+                        );
+                      })()
                     )}
 
                     {!isExistingBooking && groupSubRooms.length > 0 && (
@@ -5229,6 +5416,16 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
                     {totalPaid > 0 && (
                       <span className="text-[11px] font-bold text-rose-600 mt-0.5">
                         ค้างชำระ: ฿{remainingBalance.toLocaleString()}
+                      </span>
+                    )}
+                    {isActualCheckin && !isExistingBooking && isFreshUnderpaid && (
+                      <span className="text-[10.5px] font-black text-rose-700 bg-rose-50 border border-rose-300 px-2 py-0.5 rounded-md mt-1.5 text-center animate-pulse">
+                        🔒 ยังชำระไม่ครบ: ค้าง ฿{freshShortage.toLocaleString()}
+                      </span>
+                    )}
+                    {room.status === 'reserved' && isReservedUnderpaid && (
+                      <span className="text-[10.5px] font-black text-rose-700 bg-rose-50 border border-rose-300 px-2 py-0.5 rounded-md mt-1.5 text-center animate-pulse">
+                        🔒 ยังชำระไม่ครบ: ค้าง ฿{reservedShortage.toLocaleString()}
                       </span>
                     )}
                   </div>
@@ -5283,17 +5480,24 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
                               alert(`ขณะนี้คุณเปิดกะอยู่ที่ "${shiftLocation}" ไม่สามารถกด Check-in เข้าพักห้องของ "${roomLocation}" ข้ามสถานที่ได้\n\nกรุณาให้หน้างาน "${roomLocation}" เป็นผู้กด Check-in เมื่อลูกค้าไปถึง (หรือสลับกะไปยัง "${roomLocation}" หากเปิดกะไว้แล้ว)`);
                               return;
                             }
+                            if (isReservedUnderpaid) {
+                              alert(`⚠️ ไม่สามารถเช็คอินได้: ยังมียอดค้างชำระ ฿${reservedShortage.toLocaleString()}\n\nกรุณาเลือกช่องทางชำระเงินและเรียกเก็บเงินส่วนที่ค้างชำระให้ครบถ้วนก่อนทำการเช็คอิน`);
+                              focusPaymentInput();
+                              return;
+                            }
                             setPendingSignatureCheckin({ mode: 'reserved' });
                           }} 
                           disabled={loading || isCrossLocation}
-                          title={isCrossLocation ? `ต้องเช็คอินด้วยกะที่เปิดประจำอยู่ที่ ${roomLocation}` : 'กดเพื่อเช็คอินเข้าพักทันที'}
+                          title={isCrossLocation ? `ต้องเช็คอินด้วยกะที่เปิดประจำอยู่ที่ ${roomLocation}` : isReservedUnderpaid ? 'กรุณาเรียกเก็บเงินให้ครบก่อนเช็คอิน' : 'กดเพื่อเช็คอินเข้าพักทันที'}
                           className={`w-1/2 py-3.5 text-white font-bold rounded-2xl text-sm transition-all ${
                             isCrossLocation
                               ? 'bg-slate-300 text-slate-500 cursor-not-allowed'
+                              : isReservedUnderpaid
+                              ? 'bg-rose-600 hover:bg-rose-700 shadow-md shadow-rose-600/20 ring-2 ring-rose-400'
                               : 'active:scale-95 bg-indigo-700 hover:bg-indigo-800 shadow-md shadow-indigo-700/20'
                           }`}
                         >
-                          {isCrossLocation ? `🚪 เช็คอินที่ ${roomLocation}` : '🚪 Check-in ทันที'}
+                          {isCrossLocation ? `🚪 เช็คอินที่ ${roomLocation}` : isReservedUnderpaid ? `🔒 ค้างชำระ ฿${reservedShortage.toLocaleString()}` : '🚪 Check-in ทันที'}
                         </button>
                       </div>
                       {isCrossLocation && (
@@ -5325,6 +5529,11 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
                         onClick={() => {
                           if (dateOffset === 0) {
                             if (!ensureShiftWritable()) return;
+                            if (isFreshUnderpaid) {
+                              alert(`⚠️ ไม่สามารถเช็คอินได้: ยังชำระเงินไม่ครบถ้วน\n\nยอดที่ต้องชำระ: ฿${totalToPay.toLocaleString()}\nยอดที่รับมา: ฿${currentEnteredPayment.toLocaleString()}\nยังค้างชำระ: ฿${freshShortage.toLocaleString()}\n\nกรุณาเรียกเก็บเงินให้ครบถ้วนก่อนทำการเช็คอิน`);
+                              focusPaymentInput();
+                              return;
+                            }
                             if (!skipPhone && (!guestPhone.trim() || guestPhone.length !== 10 || !/^\d+$/.test(guestPhone))) {
                               setPendingCheckInAfterPhone({ isReservationForToday: false });
                               alert('กรุณากรอกเบอร์โทรศัพท์ลูกค้า (ตัวเลข 10 หลัก) ให้ถูกต้อง\nหรือกด "ไม่ระบุเบอร์" หากลูกค้าไม่สะดวกให้เบอร์');
@@ -5344,13 +5553,25 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
                           }
                         }} 
                         disabled={loading}
-                        className="w-full py-4 text-white font-bold rounded-2xl text-lg transition-all active:scale-98 bg-indigo-700 hover:bg-indigo-800 shadow-lg shadow-indigo-700/25 flex items-center justify-center gap-2"
+                        className={`w-full py-4 text-white font-bold rounded-2xl text-lg transition-all active:scale-98 flex items-center justify-center gap-2 ${
+                          (dateOffset === 0 && isFreshUnderpaid)
+                            ? 'bg-rose-600 hover:bg-rose-700 shadow-lg shadow-rose-600/25 ring-2 ring-rose-400'
+                            : 'bg-indigo-700 hover:bg-indigo-800 shadow-lg shadow-indigo-700/25'
+                        }`}
                       >
                         <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                           <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M5 13l4 4L19 7" />
                         </svg>
                         <span>
-                          {loading ? 'กำลังบันทึก...' : dateOffset > 0 ? 'ยืนยันจองล่วงหน้า' : 'ยืนยันเช็คอิน'}
+                          {loading ? (
+                            'กำลังบันทึก...'
+                          ) : dateOffset > 0 ? (
+                            'ยืนยันจองล่วงหน้า'
+                          ) : isFreshUnderpaid ? (
+                            `🔒 เรียกเก็บเงินให้ครบก่อนเช็คอิน (ค้าง ฿${freshShortage.toLocaleString()})`
+                          ) : (
+                            'ยืนยันเช็คอิน'
+                          )}
                         </span>
                       </button>
                       
