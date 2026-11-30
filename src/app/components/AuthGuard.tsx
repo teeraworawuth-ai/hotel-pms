@@ -3,6 +3,7 @@
 import React, { useState, useEffect } from 'react';
 import { supabase } from '@/lib/supabase';
 import { inferShiftLocation } from '@/lib/cashHandover';
+import { UserPermissions, resolveEffectivePermissions, canAccessPath } from '@/lib/permissions';
 
 export interface AuthUser {
   id: string;
@@ -13,6 +14,7 @@ export interface AuthUser {
   locations?: string[];
   primary_location?: string | null;
   can_clean?: boolean;
+  permissions?: UserPermissions;
 }
 
 export default function AuthGuard({ children }: { children: React.ReactNode }) {
@@ -72,6 +74,26 @@ export default function AuthGuard({ children }: { children: React.ReactNode }) {
             window.location.replace('/');
             return;
           }
+
+          // ตรวจสิทธิ์เข้าถึงหน้าตาม Permissions ที่กำหนด (เช่น supervisor ที่ปรับสิทธิ์เอง)
+          const effPerms = resolveEffectivePermissions(normalizedRole, parsed.permissions);
+          if (
+            normalizedRole !== 'admin' &&
+            normalizedRole !== 'staff' &&
+            normalizedRole !== 'housekeeper' &&
+            !canAccessPath(window.location.pathname, normalizedRole, effPerms)
+          ) {
+            setLoading(false);
+            const fallbackPath = effPerms.pageDashboard
+              ? '/'
+              : (effPerms.auditDaily || effPerms.auditConsolidation || effPerms.auditOtherReports)
+              ? '/audit'
+              : '/checkin';
+            if (window.location.pathname !== fallbackPath) {
+              window.location.replace(fallbackPath);
+              return;
+            }
+          }
         } else {
           localStorage.removeItem('auth_user');
         }
@@ -107,16 +129,21 @@ export default function AuthGuard({ children }: { children: React.ReactNode }) {
         setPinInput('');
         setLoading(false);
       } else {
-        const { data: roData } = await supabase
-          .from('system_settings')
-          .select('value')
-          .eq('key', 'staff_read_only')
-          .maybeSingle();
+        const [{ data: roData }, { data: permData }, { data: customRoleData }] = await Promise.all([
+          supabase.from('system_settings').select('value').eq('key', 'staff_read_only').maybeSingle(),
+          supabase.from('system_settings').select('value').eq('key', 'staff_permissions').maybeSingle(),
+          supabase.from('system_settings').select('value').eq('key', 'staff_custom_roles').maybeSingle(),
+        ]);
         const isExecReadOnly =
           Boolean(roData?.value?.[data.id]) || String(data.role || '').toLowerCase() === 'executive';
+        const customRole = customRoleData?.value?.[data.id];
         const normalizedRole = isExecReadOnly
           ? 'executive'
-          : String(data.role || 'staff').toLowerCase();
+          : String(customRole || data.role || 'staff').toLowerCase();
+        const resolvedPermissions = resolveEffectivePermissions(
+          normalizedRole,
+          permData?.value?.[data.id]
+        );
         let locations: string[] = [];
         let primary_location: string | null = null;
         if (normalizedRole === 'staff' || normalizedRole === 'housekeeper') {
@@ -151,6 +178,7 @@ export default function AuthGuard({ children }: { children: React.ReactNode }) {
           locations,
           primary_location,
           can_clean,
+          permissions: resolvedPermissions,
         };
         localStorage.setItem('auth_user', JSON.stringify(authUser));
         setUser(authUser);

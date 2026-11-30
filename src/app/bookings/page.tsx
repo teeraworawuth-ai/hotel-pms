@@ -40,6 +40,10 @@ export interface BookingReportItem {
   paymentMethod: string; // ช่องทางการจ่ายมัดจำ เช่น โอน KBank, เงินสด
   remainingBalance: number; // ยอดคงเหลือที่ต้องเรียกเก็บวันเข้าพัก
   status: "reserved" | "checked_in" | "checked_out" | "cancelled";
+  actualCheckInTime?: string | null;
+  actualCheckOutTime?: string | null;
+  cancellationStatus?: "refunded" | "non_refunded" | "no_deposit" | null;
+  cancellationRefundAmount?: number;
   note?: string;
   bookedAtDateStr: string;
 }
@@ -76,7 +80,8 @@ const MOCK_BOOKINGS: BookingReportItem[] = [
     depositPaid: 300,
     paymentMethod: "โอน KBank",
     remainingBalance: 300,
-    status: "reserved",
+    status: "checked_in",
+    actualCheckInTime: "2026-11-28T14:15:00+07:00",
     note: "ขอห้องปลอดบุหรี่ ชั้น 1",
     bookedAtDateStr: "26 พ.ย. 69",
   },
@@ -116,7 +121,8 @@ const MOCK_BOOKINGS: BookingReportItem[] = [
     depositPaid: 1000,
     paymentMethod: "โอน SCB",
     remainingBalance: 1200,
-    status: "reserved",
+    status: "checked_in",
+    actualCheckInTime: "2026-11-28T18:30:00+07:00",
     note: "จองคู่กับห้อง 206 • ขอเตียงเสริม 1 ชุดในห้องนี้",
     bookedAtDateStr: "27 พ.ย. 69",
   },
@@ -196,7 +202,9 @@ const MOCK_BOOKINGS: BookingReportItem[] = [
     depositPaid: 800,
     paymentMethod: "เงินสด",
     remainingBalance: 900,
-    status: "reserved",
+    status: "checked_out",
+    actualCheckInTime: "2026-11-28T13:00:00+07:00",
+    actualCheckOutTime: "2026-11-30T11:45:00+07:00",
     note: "ขอน้ำดื่มเพิ่ม 2 ขวด • เช่ารถมอเตอร์ไซค์ 2 วัน",
     bookedAtDateStr: "27 พ.ย. 69",
   },
@@ -498,13 +506,226 @@ const MOCK_BOOKINGS: BookingReportItem[] = [
     note: "วาเลนไทน์ 70 • ต้องการบริการเช่ารถยนต์รับส่ง",
     bookedAtDateStr: "22 พ.ย. 69",
   },
+  // =================== ตัวอย่างเพิ่มเติมสำหรับตรวจสอบสถานะ ===================
+  {
+    id: "mock-13-noshow",
+    bookingRef: "BK-261125-01",
+    roomNo: "105",
+    roomType: "เตียงเดี่ยว",
+    location: "ซอย1",
+    guestName: "คุณวิทยา มั่นคง",
+    guestPhone: "089-112-2334",
+    guestCount: 1,
+    checkInDate: "2026-11-25",
+    checkInTimeStr: "14:00 น.",
+    checkOutDate: "2026-11-26",
+    checkOutTimeStr: "12:00 น.",
+    nights: 1,
+    staffName: "เมย์",
+    baseRoomPrice: 600,
+    roomRatePerNight: 600,
+    oneTimeServices: [],
+    dailyServices: [],
+    keyDeposit: 200,
+    totalPrice: 600,
+    depositPaid: 300,
+    paymentMethod: "โอน KBank",
+    remainingBalance: 300,
+    status: "reserved",
+    note: "ลูกค้าไม่ได้ติดต่อและไม่เข้ามาเช็คอิน (เลยกำหนด)",
+    bookedAtDateStr: "24 พ.ย. 69",
+  },
+  {
+    id: "mock-14-cancel-refund",
+    bookingRef: "BK-261128-08",
+    roomNo: "202",
+    roomType: "เตียงคู่",
+    location: "ซอย1",
+    guestName: "คุณสมศักดิ์ นรินทร์เดช",
+    guestPhone: "088-765-4321",
+    guestCount: 2,
+    checkInDate: "2026-11-28",
+    checkInTimeStr: "15:00 น.",
+    checkOutDate: "2026-11-29",
+    checkOutTimeStr: "12:00 น.",
+    nights: 1,
+    staffName: "แอล",
+    baseRoomPrice: 800,
+    roomRatePerNight: 800,
+    oneTimeServices: [],
+    dailyServices: [],
+    keyDeposit: 200,
+    totalPrice: 800,
+    depositPaid: 400,
+    paymentMethod: "โอน SCB",
+    remainingBalance: 0,
+    status: "cancelled",
+    cancellationStatus: "refunded",
+    cancellationRefundAmount: 400,
+    note: "ยกเลิกเนื่องจากติดธุระด่วน แจ้งล่วงหน้า 3 วัน โอนคืนมัดจำแล้ว",
+    bookedAtDateStr: "24 พ.ย. 69",
+  },
+  {
+    id: "mock-15-cancel-norefund",
+    bookingRef: "BK-261128-09",
+    roomNo: "บ้าน 3",
+    roomType: "บ้านเดี่ยว",
+    location: "ซามีญ่า",
+    guestName: "คุณจันทร์จิรา สว่างจิต",
+    guestPhone: "086-554-3322",
+    guestCount: 4,
+    checkInDate: "2026-11-28",
+    checkInTimeStr: "16:00 น.",
+    checkOutDate: "2026-11-29",
+    checkOutTimeStr: "12:00 น.",
+    nights: 1,
+    staffName: "บี",
+    baseRoomPrice: 2000,
+    roomRatePerNight: 2000,
+    oneTimeServices: [],
+    dailyServices: [],
+    keyDeposit: 500,
+    totalPrice: 2000,
+    depositPaid: 1000,
+    paymentMethod: "โอน KBank",
+    remainingBalance: 1000,
+    status: "cancelled",
+    cancellationStatus: "non_refunded",
+    note: "ยกเลิกกะทันหันในวันเข้าพัก ตามนโยบายริบเงินมัดจำ",
+    bookedAtDateStr: "26 พ.ย. 69",
+  },
 ];
+
+// จัดรูปแบบวันที่ออกเป็น วว/ดด/ปปปป พ.ศ. คั่นด้วย Slash (/) สำหรับรายงานการจองล่วงหน้าโดยเฉพาะ
+export const formatBuddhistSlashDate = (ymdStr: string) => {
+  if (!ymdStr) return "-";
+  const parts = ymdStr.split("-");
+  if (parts.length === 3) {
+    const y = parseInt(parts[0], 10);
+    const m = parts[1];
+    const d = parts[2];
+    const bYear = y > 2400 ? y : y + 543;
+    return `${d}/${m}/${bYear}`;
+  }
+  return ymdStr;
+};
+
+export type BookingStatusDetail = {
+  kind: "checked_in" | "checked_out" | "upcoming" | "no_show" | "cancelled";
+  badgeText: string;
+  subText?: string;
+  badgeClass: string;
+  subClass?: string;
+};
+
+export function getDetailedBookingStatus(item: BookingReportItem): BookingStatusDetail {
+  const now = new Date();
+  const padZero = (n: number) => String(n).padStart(2, "0");
+  const todayStr = `${now.getFullYear()}-${padZero(now.getMonth() + 1)}-${padZero(now.getDate())}`;
+
+  // 1. ยกเลิก (ระบุว่าคืนเงินหรือไม่คืนเงินอย่างชัดเจน)
+  if (item.status === "cancelled") {
+    if (
+      item.cancellationStatus === "refunded" ||
+      (item.cancellationRefundAmount && item.cancellationRefundAmount > 0)
+    ) {
+      const amt = item.cancellationRefundAmount || item.depositPaid;
+      return {
+        kind: "cancelled",
+        badgeText: "⚪ ยกเลิก",
+        subText: amt > 0 ? `คืนเงินแล้ว (฿${amt.toLocaleString()})` : "คืนเงินเรียบร้อย",
+        badgeClass: "bg-slate-100 text-slate-700 border-slate-300 font-bold",
+        subClass: "text-blue-700 font-bold",
+      };
+    }
+    if (item.depositPaid > 0 || item.cancellationStatus === "non_refunded") {
+      return {
+        kind: "cancelled",
+        badgeText: "⚪ ยกเลิก",
+        subText: `ไม่คืนเงิน (ริบมัดจำ ฿${item.depositPaid.toLocaleString()})`,
+        badgeClass: "bg-rose-50 text-rose-800 border-rose-300 font-bold",
+        subClass: "text-rose-700 font-bold",
+      };
+    }
+    return {
+      kind: "cancelled",
+      badgeText: "⚪ ยกเลิก",
+      subText: "ไม่มีมัดจำ",
+      badgeClass: "bg-slate-100 text-slate-500 border-slate-200 font-medium",
+      subClass: "text-slate-400 font-medium",
+    };
+  }
+
+  // 2. เข้าพักแล้ว (ระบุวันและเวลาจริงที่เข้าพัก)
+  if (item.status === "checked_in" || item.status === "checked_out" || item.actualCheckInTime) {
+    let timeDisplay = "";
+    if (item.actualCheckInTime) {
+      const dt = new Date(item.actualCheckInTime);
+      if (!isNaN(dt.getTime())) {
+        const bYear = (dt.getFullYear() > 2400 ? dt.getFullYear() : dt.getFullYear() + 543) % 100;
+        timeDisplay = `${padZero(dt.getDate())}/${padZero(dt.getMonth() + 1)}/${bYear} ${padZero(dt.getHours())}:${padZero(dt.getMinutes())} น.`;
+      }
+    }
+    if (!timeDisplay) {
+      timeDisplay = `${formatBuddhistSlashDate(item.checkInDate)} ${item.checkInTimeStr}`;
+    }
+
+    if (item.status === "checked_out") {
+      return {
+        kind: "checked_out",
+        badgeText: "🟢 เช็คเอาท์แล้ว",
+        subText: `เข้าเมื่อ: ${timeDisplay}`,
+        badgeClass: "bg-emerald-100 text-emerald-900 border-emerald-300 font-black",
+        subClass: "text-emerald-800 text-[9px] font-semibold",
+      };
+    }
+
+    return {
+      kind: "checked_in",
+      badgeText: "🟢 เข้าพักแล้ว",
+      subText: `เข้าเมื่อ: ${timeDisplay}`,
+      badgeClass: "bg-emerald-50 text-emerald-800 border-emerald-300 font-black",
+      subClass: "text-emerald-700 text-[9px] font-semibold",
+    };
+  }
+
+  // 3. ยังไม่ได้เข้าพัก
+  if (item.checkInDate < todayStr) {
+    // ข้ามวันมาแล้ว เลยกำหนดวันเข้าพัก
+    return {
+      kind: "no_show",
+      badgeText: "🔴 ลูกค้าไม่มา",
+      subText: `เลยกำหนด (${formatBuddhistSlashDate(item.checkInDate)})`,
+      badgeClass: "bg-rose-100 text-rose-800 border-rose-300 font-black",
+      subClass: "text-rose-700 text-[9px] font-bold",
+    };
+  }
+
+  if (item.checkInDate === todayStr) {
+    return {
+      kind: "upcoming",
+      badgeText: "🟣 รอเข้าพักวันนี้",
+      subText: `นัดเวลา ${item.checkInTimeStr}`,
+      badgeClass: "bg-indigo-50 text-indigo-800 border-indigo-200 font-bold",
+      subClass: "text-indigo-600 text-[9px] font-medium",
+    };
+  }
+
+  // ยังไม่ถึงกำหนดเวลา
+  return {
+    kind: "upcoming",
+    badgeText: "🟣 ยังไม่ถึงกำหนด",
+    subText: `นัดเข้า ${formatBuddhistSlashDate(item.checkInDate)}`,
+    badgeClass: "bg-purple-50 text-purple-800 border-purple-200 font-semibold",
+    subClass: "text-purple-600 text-[9px] font-medium",
+  };
+}
 
 export default function BookingsPage() {
   const [viewMode, setViewMode] = useState<"document" | "daily_summary" | "table">("document");
   const [dataSource, setDataSource] = useState<"mock" | "live">("mock");
   const [locationFilter, setLocationFilter] = useState<string>("ALL");
-  const [statusFilter, setStatusFilter] = useState<string>("reserved");
+  const [statusFilter, setStatusFilter] = useState<string>("all");
   const [searchTerm, setSearchTerm] = useState("");
   // โหมดการจัดกลุ่มในแต่ละวัน: "by_location" (แยกหมวดตามสถานที่) หรือ "unified" (รวมตารางเดียว)
   const [groupModeInDate, setGroupModeInDate] = useState<"by_location" | "unified">("by_location");
@@ -524,15 +745,14 @@ export default function BookingsPage() {
             .from("bookings")
             .select(`
               id, room_id, guest_name, guest_phone, guest_count,
-              check_in_time, check_out_time, status, actual_price,
-              staff_name, created_at, key_deposit
+              check_in_time, check_out_time, actual_check_in_time, actual_check_out_time,
+              status, actual_price, staff_name, created_at, key_deposit
             `)
             .order("check_in_time", { ascending: true })
             .limit(500),
           supabase
             .from("ledger_transactions")
-            .select("booking_id, transaction_type, category, amount, notes")
-            .eq("transaction_type", "payment"),
+            .select("booking_id, transaction_type, category, amount, notes"),
           supabase
             .from("booking_daily_extras")
             .select("booking_id, category, amount, unit_price, quantity, target_date, notes"),
@@ -542,14 +762,26 @@ export default function BookingsPage() {
         (roomsRes.data || []).forEach((r: any) => roomsMap.set(r.id, r));
 
         const paymentsMap = new Map<string, { totalPaid: number; method: string }>();
+        const refundsMap = new Map<string, number>();
         (ledgersRes.data || []).forEach((t: any) => {
-          const prev = paymentsMap.get(t.booking_id) || { totalPaid: 0, method: "" };
-          const amt = Math.abs(Number(t.amount || 0));
-          prev.totalPaid += amt;
-          if (!prev.method) {
-            prev.method = t.category === "cash" ? "เงินสด" : "โอน";
+          if (!t.booking_id) return;
+          const isVoidOrRefund =
+            t.transaction_type === "refund" ||
+            String(t.category || "").includes("Voided") ||
+            String(t.category || "").includes("ยกเลิก") ||
+            String(t.notes || "").includes("ยกเลิก");
+
+          if (isVoidOrRefund) {
+            refundsMap.set(t.booking_id, (refundsMap.get(t.booking_id) || 0) + Math.abs(Number(t.amount || 0)));
+          } else if (t.transaction_type === "payment") {
+            const prev = paymentsMap.get(t.booking_id) || { totalPaid: 0, method: "" };
+            const amt = Math.abs(Number(t.amount || 0));
+            prev.totalPaid += amt;
+            if (!prev.method) {
+              prev.method = t.category === "cash" ? "เงินสด" : "โอน";
+            }
+            paymentsMap.set(t.booking_id, prev);
           }
-          paymentsMap.set(t.booking_id, prev);
         });
 
         // จัดกลุ่มบริการเสริมรายวันจาก booking_daily_extras
@@ -671,6 +903,17 @@ export default function BookingsPage() {
             paymentMethod: pay.method || "โอน",
             remainingBalance,
             status: b.status as any,
+            actualCheckInTime: b.actual_check_in_time || null,
+            actualCheckOutTime: b.actual_check_out_time || null,
+            cancellationStatus:
+              b.status === "cancelled"
+                ? (refundsMap.get(b.id) || 0) > 0
+                  ? "refunded"
+                  : depositPaid > 0
+                  ? "non_refunded"
+                  : "no_deposit"
+                : null,
+            cancellationRefundAmount: refundsMap.get(b.id) || 0,
             note: b.notes || "",
             bookedAtDateStr: b.created_at
               ? new Date(b.created_at).toLocaleDateString("th-TH", { day: "2-digit", month: "short" })
@@ -697,7 +940,13 @@ export default function BookingsPage() {
     return rawList
       .filter((b) => {
         if (locationFilter !== "ALL" && b.location !== locationFilter) return false;
-        if (statusFilter !== "all" && b.status !== statusFilter) return false;
+        if (statusFilter !== "all") {
+          const detailSt = getDetailedBookingStatus(b);
+          if (statusFilter === "upcoming" && detailSt.kind !== "upcoming") return false;
+          if (statusFilter === "checked_in" && detailSt.kind !== "checked_in" && detailSt.kind !== "checked_out") return false;
+          if (statusFilter === "no_show" && detailSt.kind !== "no_show") return false;
+          if (statusFilter === "cancelled" && detailSt.kind !== "cancelled") return false;
+        }
         if (searchTerm.trim()) {
           const q = searchTerm.toLowerCase();
           const matchName = b.guestName.toLowerCase().includes(q);
@@ -827,18 +1076,20 @@ export default function BookingsPage() {
     }
   };
 
-  // จัดรูปแบบวันที่ออกเป็น วว/ดด/ปปปป พ.ศ. คั่นด้วย Slash (/) สำหรับรายงานการจองล่วงหน้าโดยเฉพาะ
-  const formatBuddhistSlashDate = (ymdStr: string) => {
-    if (!ymdStr) return "-";
-    const parts = ymdStr.split("-");
-    if (parts.length === 3) {
-      const y = parseInt(parts[0], 10);
-      const m = parts[1];
-      const d = parts[2];
-      const bYear = y > 2400 ? y : y + 543;
-      return `${d}/${m}/${bYear}`;
-    }
-    return ymdStr;
+  const renderDetailedStatusBadge = (item: BookingReportItem) => {
+    const st = getDetailedBookingStatus(item);
+    return (
+      <div className="flex flex-col items-center justify-center gap-0.5 whitespace-nowrap leading-tight">
+        <span className={`inline-block px-1.5 py-0.5 rounded text-[9.5px] border shadow-2xs ${st.badgeClass}`}>
+          {st.badgeText}
+        </span>
+        {st.subText && (
+          <span className={`text-[8.5px] leading-tight ${st.subClass || "text-slate-500"}`}>
+            {st.subText}
+          </span>
+        )}
+      </div>
+    );
   };
 
   const getLocationBadgeStyle = (loc: string) => {
@@ -1008,6 +1259,31 @@ export default function BookingsPage() {
                 {loc.label}
               </button>
             ))}
+
+            {/* ตัวกรองสถานะการเข้าพัก */}
+            <div className="flex items-center gap-1 ml-1 sm:ml-2 pl-2 border-l border-slate-300 flex-wrap">
+              <span className="font-bold text-slate-500">สถานะ:</span>
+              {[
+                { key: "all", label: "ทั้งหมด" },
+                { key: "upcoming", label: "🟣 ยังไม่ถึงกำหนด" },
+                { key: "checked_in", label: "🟢 เข้าพักแล้ว" },
+                { key: "no_show", label: "🔴 ลูกค้าไม่มา" },
+                { key: "cancelled", label: "⚪ ยกเลิก" },
+              ].map((st) => (
+                <button
+                  key={st.key}
+                  type="button"
+                  onClick={() => setStatusFilter(st.key)}
+                  className={`px-2 py-1 rounded-lg font-bold text-[11px] transition-all cursor-pointer ${
+                    statusFilter === st.key
+                      ? "bg-slate-900 text-white shadow-2xs font-black"
+                      : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                  }`}
+                >
+                  {st.label}
+                </button>
+              ))}
+            </div>
 
             {/* ปุ่มสลับรูปแบบการจัดกลุ่มสถานที่ในวันเดียวกัน */}
             {viewMode === "document" && (
@@ -1352,6 +1628,11 @@ export default function BookingsPage() {
                           )}
                         </td>
 
+                        {/* สถานะการเข้าพัก (เข้าพักแล้ว วันเวลา / ยังไม่ถึงกำหนด / ลูกค้าไม่มา / ยกเลิก) */}
+                        <td className="py-1.5 px-1.5 text-center whitespace-nowrap">
+                          {renderDetailedStatusBadge(item)}
+                        </td>
+
                         {/* หมายเหตุ / คำขอพิเศษ (แสดงไฮไลต์เด่นชัด) */}
                         <td className="py-1.5 px-2 text-[10.5px] leading-snug">
                           {item.note ? (
@@ -1419,6 +1700,7 @@ export default function BookingsPage() {
                               <th className="py-2 px-2 text-right w-24">แจกแจงยอดรวม</th>
                               <th className="py-2 px-2 text-right w-20">มัดจำแล้ว</th>
                               <th className="py-2 px-2 text-right w-20">คงเหลือเก็บ</th>
+                              <th className="py-2 px-2 text-center w-28 whitespace-nowrap">สถานะ</th>
                               <th className="py-2 px-2.5">หมายเหตุ</th>
                             </tr>
                           </thead>
@@ -1429,7 +1711,7 @@ export default function BookingsPage() {
                                 <Fragment key={`${dateKey}-${lg.location}`}>
                                   {/* แถบคั่นหมวดสถานที่พร้อมสรุปยอดของสาขานั้น */}
                                   <tr className="bg-slate-200/90 text-slate-900 font-black border-y-2 border-slate-300">
-                                    <td colSpan={11} className="py-1 px-3">
+                                    <td colSpan={12} className="py-1 px-3">
                                       <div className="flex items-center justify-between flex-wrap gap-2 text-xs">
                                         <div className="flex items-center gap-2">
                                           <span className="text-sm">
@@ -1559,13 +1841,14 @@ export default function BookingsPage() {
                     <th className="py-2 px-2 text-right">ยอดรวม (฿)</th>
                     <th className="py-2 px-2 text-right">มัดจำแล้ว (฿)</th>
                     <th className="py-2 px-2 text-right">คงเหลือเก็บ (฿)</th>
+                    <th className="py-2 px-2 text-center whitespace-nowrap">สถานะ</th>
                     <th className="py-2 px-2.5 min-w-[140px]">หมายเหตุ</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200 bg-white">
                   {sortedByRef.length === 0 ? (
                     <tr>
-                      <td colSpan={11} className="py-10 text-center text-slate-400 font-bold">
+                      <td colSpan={12} className="py-10 text-center text-slate-400 font-bold">
                         ไม่พบข้อมูลการจองตามเงื่อนไขที่เลือก
                       </td>
                     </tr>
@@ -1615,6 +1898,9 @@ export default function BookingsPage() {
                         </td>
                         <td className="py-1.5 px-2 text-right font-black text-amber-700 whitespace-nowrap">
                           ฿{item.remainingBalance.toLocaleString()}
+                        </td>
+                        <td className="py-1.5 px-2 text-center whitespace-nowrap">
+                          {renderDetailedStatusBadge(item)}
                         </td>
                         <td className="py-1.5 px-2.5 text-[9.5px] text-slate-600">{item.note || "-"}</td>
                       </tr>
@@ -1758,7 +2044,7 @@ export default function BookingsPage() {
                         ฿{b.remainingBalance.toLocaleString()}
                       </td>
                       <td className="px-4 py-3 text-center">
-                        {getStatusBadge(b.status)}
+                        {renderDetailedStatusBadge(b)}
                       </td>
                     </tr>
                   ))

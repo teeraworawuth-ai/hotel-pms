@@ -138,6 +138,7 @@ export type LocationReportSnapshot = {
   liveRequiredTotal?: number;
   liveShiftSections?: ShiftSectionData[];
   mgrBroughtForward?: number;
+  mgrNetShiftsOverride?: number | null;
   mgrOutExpenseOverride?: number | null;
   mgrBankDeposit?: number;
 };
@@ -166,7 +167,7 @@ export type ShiftExpensesEditTarget = {
 };
 
 export type ManagerBoxEditTarget = {
-  boxType: "box1" | "box3" | "box4";
+  boxType: "box1" | "box2" | "box3" | "box4";
   mgrBrought: number;
   mgrNetShifts: number;
   mgrOutExp: number;
@@ -1341,7 +1342,7 @@ export default function FinancialReportType2View({
   const liveNetFromShifts = liveMidSentTotal + liveCloseSentTotal;
 
   const mgrBrought = isProto ? 15000 : Number(report.mgrBroughtForward ?? 0);
-  const mgrNetShifts = isProto ? 12150 : liveNetFromShifts;
+  const mgrNetShifts = isProto ? 12150 : Number(report.mgrNetShiftsOverride ?? liveNetFromShifts);
   const mgrOutExp = isProto ? outShiftExpAmount : Number(report.mgrOutExpenseOverride ?? outShiftExpAmount);
   const mgrBankDep = isProto ? 18000 : Number(report.mgrBankDeposit ?? 0);
   const mgrCarried = mgrBrought + mgrNetShifts - mgrOutExp - mgrBankDep;
@@ -3297,12 +3298,30 @@ export default function FinancialReportType2View({
                       {fmtNum(mgrBrought)} ฿
                     </div>
                   </div>
-                  <div className="bg-emerald-50/70 px-[2px] py-[4.5px] min-w-0 rounded border border-emerald-200 flex flex-col justify-center">
+                  <div
+                    onClick={() =>
+                      canEditReport &&
+                      !isProto &&
+                      onClickEditManagerBox?.({
+                        boxType: "box2",
+                        mgrBrought,
+                        mgrNetShifts,
+                        mgrOutExp,
+                        mgrBankDep,
+                        mgrCarried,
+                      })
+                    }
+                    className={`bg-emerald-50/70 px-[2px] py-[4.5px] min-w-0 rounded border border-emerald-200 flex flex-col justify-center ${
+                      canEditReport && !isProto
+                        ? "cursor-pointer hover:ring-1 hover:ring-amber-400 hover:bg-emerald-100/70"
+                        : ""
+                    }`}
+                  >
                     <div className="text-[8.2px] leading-tight text-emerald-900 font-bold whitespace-nowrap">
                       2. รับสุทธิ
                     </div>
                     <div className="text-[11.9px] font-black text-emerald-700 mt-0.5 tracking-tighter leading-none whitespace-nowrap">
-                      +{fmtNum(mgrNetShifts)} ฿
+                      {renderAuditTrail(`mgr_${selectedLocation}_box2`)}+{fmtNum(mgrNetShifts)} ฿
                     </div>
                   </div>
                   <div

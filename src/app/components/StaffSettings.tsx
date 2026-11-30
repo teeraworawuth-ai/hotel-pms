@@ -2,21 +2,44 @@
 
 import React, { useState, useEffect } from 'react';
 import { supabase } from '@/lib/supabase';
+import {
+  UserRole,
+  UserPermissions,
+  ROLE_LEVEL,
+  ROLE_LABELS,
+  PERMISSION_LABELS,
+  getDefaultPermissionsForRole,
+  resolveEffectivePermissions,
+  canManageRole,
+} from '@/lib/permissions';
 
 interface Staff {
   id: string;
   name: string;
   pin: string;
-  role: 'admin' | 'manager' | 'executive' | 'staff' | 'housekeeper';
+  role: UserRole;
   is_active: boolean;
 }
 
+const ALL_ROLES_ORDERED: { value: UserRole; label: string; desc: string; badgeClass: string }[] = [
+  { value: 'admin', label: 'แอดมิน / เจ้าของ (Admin)', desc: 'สิทธิ์สูงสุด จัดการได้ทุกระดับและทุกหน้า', badgeClass: 'bg-blue-100 text-blue-800 border-blue-300' },
+  { value: 'manager', label: 'ผู้จัดการ (Manager)', desc: 'ดูแลงานจัดการทั้งหมด ยกเว้นระดับแอดมิน', badgeClass: 'bg-indigo-100 text-indigo-800 border-indigo-300' },
+  { value: 'supervisor', label: '🛡️ ผู้ดูแล / ผู้ตรวจสอบ (Supervisor)', desc: 'ดูแลส่วนออดิทตรวจสอบ & จัดการพนักงานระดับล่าง (ปรับสิทธิ์ย่อยได้)', badgeClass: 'bg-emerald-100 text-emerald-900 border-emerald-300' },
+  { value: 'executive', label: '👁️ ผู้บริหาร (ดูอย่างเดียว)', desc: 'ดูได้ 3 หน้าหลัก ห้ามแก้ไขข้อมูล', badgeClass: 'bg-purple-100 text-purple-900 border-purple-300' },
+  { value: 'staff', label: 'พนักงาน (Staff)', desc: 'ใช้งานหน้าเคาน์เตอร์ Check-in ตามสาขาที่กำหนด', badgeClass: 'bg-amber-100 text-amber-800 border-amber-300' },
+  { value: 'housekeeper', label: 'แม่บ้าน (Housekeeper)', desc: 'อัปเดตสถานะทำความสะอาดห้องพัก', badgeClass: 'bg-teal-100 text-teal-800 border-teal-300' },
+];
+
 export default function StaffSettings() {
+  const [actorRole, setActorRole] = useState<string>('admin');
+  const [actorId, setActorId] = useState<string>('');
   const [staffList, setStaffList] = useState<Staff[]>([]);
   const [staffLocations, setStaffLocations] = useState<Record<string, string[]>>({});
   const [staffPrimaryLocations, setStaffPrimaryLocations] = useState<Record<string, string>>({});
   const [cleanFlags, setCleanFlags] = useState<Record<string, boolean>>({});
   const [readOnlyFlags, setReadOnlyFlags] = useState<Record<string, boolean>>({});
+  const [customRolesMap, setCustomRolesMap] = useState<Record<string, UserRole>>({});
+  const [permissionsMap, setPermissionsMap] = useState<Record<string, Partial<UserPermissions>>>({});
   const [canClean, setCanClean] = useState(false);
   const [locations, setLocations] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
@@ -24,54 +47,79 @@ export default function StaffSettings() {
   // Form State
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingStaff, setEditingStaff] = useState<Staff | null>(null);
-  const [formData, setFormData] = useState<{name: string, pin: string, role: 'admin'|'manager'|'executive'|'staff'|'housekeeper'}>({
+  const [formData, setFormData] = useState<{ name: string; pin: string; role: UserRole }>({
     name: '', pin: '', role: 'staff'
   });
+  const [formPerms, setFormPerms] = useState<UserPermissions>(getDefaultPermissionsForRole('staff'));
   const [primaryLocation, setPrimaryLocation] = useState<string>('');
   const [selectedLocations, setSelectedLocations] = useState<string[]>([]);
   const [formError, setFormError] = useState('');
 
   useEffect(() => {
+    try {
+      const saved = localStorage.getItem('auth_user');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed?.role) setActorRole(String(parsed.role).toLowerCase());
+        if (parsed?.id) setActorId(String(parsed.id));
+      }
+    } catch {}
     fetchData();
   }, []);
 
   const fetchData = async () => {
     setLoading(true);
-    // Fetch Staff
     const { data: staffData } = await supabase.from('staff').select('*').order('created_at', { ascending: true });
-    if (staffData) setStaffList(staffData);
 
-    // Fetch Locations
     const { data: roomsData } = await supabase.from('rooms').select('location');
     if (roomsData) {
       const locs = Array.from(new Set(roomsData.map(r => r.location).filter(Boolean))) as string[];
       setLocations(locs.sort());
     }
 
-    // Fetch Staff Locations & Primary Locations from system_settings
-    const [{ data: settingsData }, { data: primaryData }, { data: hkData }, { data: roData }] = await Promise.all([
+    const [
+      { data: settingsData },
+      { data: primaryData },
+      { data: hkData },
+      { data: roData },
+      { data: customRoleRes },
+      { data: permsRes },
+    ] = await Promise.all([
       supabase.from('system_settings').select('value').eq('key', 'staff_locations').maybeSingle(),
       supabase.from('system_settings').select('value').eq('key', 'staff_primary_locations').maybeSingle(),
       supabase.from('system_settings').select('value').eq('key', 'staff_housekeeping').maybeSingle(),
       supabase.from('system_settings').select('value').eq('key', 'staff_read_only').maybeSingle(),
+      supabase.from('system_settings').select('value').eq('key', 'staff_custom_roles').maybeSingle(),
+      supabase.from('system_settings').select('value').eq('key', 'staff_permissions').maybeSingle(),
     ]);
 
     const locMap = (settingsData?.value as Record<string, string[]>) || {};
     const primMap = (primaryData?.value as Record<string, string>) || {};
     const roMap = (roData?.value as Record<string, boolean>) || {};
+    const cRoles = (customRoleRes?.value as Record<string, UserRole>) || {};
+    const pMap = (permsRes?.value as Record<string, Partial<UserPermissions>>) || {};
+
     setStaffLocations(locMap);
     setStaffPrimaryLocations(primMap);
     setReadOnlyFlags(roMap);
+    setCustomRolesMap(cRoles);
+    setPermissionsMap(pMap);
     if (hkData && hkData.value) setCleanFlags(hkData.value);
+
     if (staffData) {
       setStaffList(
-        staffData.map((s: any) => ({
-          ...s,
-          role: roMap[s.id] || s.role === 'executive' ? 'executive' : s.role,
-        }))
+        staffData.map((s: any) => {
+          const effRole: UserRole = (roMap[s.id] || s.role === 'executive')
+            ? 'executive'
+            : (cRoles[s.id] || s.role || 'staff');
+          return {
+            ...s,
+            role: effRole,
+          };
+        })
       );
     }
-    
+
     setLoading(false);
   };
 
@@ -82,24 +130,46 @@ export default function StaffSettings() {
     return locs[0] || '';
   };
 
+  // รายชื่อผู้ใช้งานที่มองเห็นได้ตามลำดับชั้น (หากไม่ใช่แอดมิน จะเห็นเฉพาะระดับที่ต่ำกว่าตนเองเท่านั้น)
+  const visibleStaffList = staffList.filter((s) => {
+    if (actorRole === 'admin') return true;
+    return canManageRole(actorRole, s.role);
+  });
+
+  // ตัวเลือก Role ที่อนุญาตให้เลือกสร้าง/แก้ไขได้ตามลำดับชั้น
+  const assignableRoles = ALL_ROLES_ORDERED.filter((r) => canManageRole(actorRole, r.value));
+
   const handleOpenModal = (staff: Staff | null = null) => {
     setFormError('');
     if (staff) {
+      if (!canManageRole(actorRole, staff.role)) {
+        return;
+      }
       setEditingStaff(staff);
       setFormData({ name: staff.name, pin: staff.pin, role: staff.role });
+      setFormPerms(resolveEffectivePermissions(staff.role, permissionsMap[staff.id]));
       const locs = staffLocations[staff.id] || [];
       const prim = getEffectivePrimary(staff.id);
       setPrimaryLocation(prim);
       setSelectedLocations(locs);
       setCanClean(!!cleanFlags[staff.id]);
     } else {
+      const defaultNewRole: UserRole = assignableRoles.some((r) => r.value === 'staff')
+        ? 'staff'
+        : (assignableRoles[0]?.value || 'housekeeper');
       setEditingStaff(null);
-      setFormData({ name: '', pin: '', role: 'staff' });
+      setFormData({ name: '', pin: '', role: defaultNewRole });
+      setFormPerms(getDefaultPermissionsForRole(defaultNewRole));
       setPrimaryLocation('');
       setSelectedLocations([]);
       setCanClean(false);
     }
     setIsModalOpen(true);
+  };
+
+  const handleRoleChange = (newRole: UserRole) => {
+    setFormData((prev) => ({ ...prev, role: newRole }));
+    setFormPerms(getDefaultPermissionsForRole(newRole));
   };
 
   const handleSelectPrimaryLocation = (loc: string) => {
@@ -111,7 +181,7 @@ export default function StaffSettings() {
   };
 
   const handleToggleSecondaryLocation = (loc: string) => {
-    if (loc === primaryLocation) return; // สถานที่หลักถูกเลือกอยู่แล้ว
+    if (loc === primaryLocation) return;
     if (selectedLocations.includes(loc)) {
       setSelectedLocations(prev => prev.filter(l => l !== loc));
     } else {
@@ -128,6 +198,10 @@ export default function StaffSettings() {
   };
 
   const handleSave = async () => {
+    if (!canManageRole(actorRole, formData.role)) {
+      setFormError('คุณไม่มีสิทธิ์กำหนดบทบาทในระดับเท่ากับหรือสูงกว่าตนเอง');
+      return;
+    }
     if (!formData.name || !formData.pin || formData.pin.length !== 4) {
       setFormError('กรุณากรอกชื่อ และ รหัส PIN 4 หลัก');
       return;
@@ -145,9 +219,9 @@ export default function StaffSettings() {
     }
 
     let savedStaffId = '';
-
     const isExecRole = formData.role === 'executive';
-    const dbRoleToTry = isExecRole ? 'executive' : formData.role;
+    const isCustomFallbackRole = formData.role === 'supervisor' || isExecRole;
+    const dbRoleToTry = formData.role;
 
     if (editingStaff) {
       let { error } = await supabase.from('staff').update({
@@ -155,11 +229,12 @@ export default function StaffSettings() {
         pin: formData.pin,
         role: dbRoleToTry
       }).eq('id', editingStaff.id);
-      if (error && isExecRole) {
+      if (error && isCustomFallbackRole) {
+        const fallbackDbRole = isExecRole ? 'admin' : 'staff';
         const retry = await supabase.from('staff').update({
           name: formData.name,
           pin: formData.pin,
-          role: 'admin'
+          role: fallbackDbRole
         }).eq('id', editingStaff.id);
         error = retry.error;
       }
@@ -171,11 +246,12 @@ export default function StaffSettings() {
         pin: formData.pin,
         role: dbRoleToTry
       }).select().single();
-      if (error && isExecRole) {
+      if (error && isCustomFallbackRole) {
+        const fallbackDbRole = isExecRole ? 'admin' : 'staff';
         const retry = await supabase.from('staff').insert({
           name: formData.name,
           pin: formData.pin,
-          role: 'admin'
+          role: fallbackDbRole
         }).select().single();
         data = retry.data;
         error = retry.error;
@@ -184,15 +260,40 @@ export default function StaffSettings() {
       savedStaffId = data.id;
     }
 
-    // Save Read-Only Executive flag in system_settings
+    // Save Read-Only Executive flag & Custom Role mapping
     {
-      const { data: curRo } = await supabase.from('system_settings').select('value').eq('key', 'staff_read_only').maybeSingle();
-      const roBase = (curRo?.value as Record<string, boolean>) || {};
-      const roNew = { ...roBase };
+      const [{ data: curRo }, { data: curCustom }, { data: curPerms }] = await Promise.all([
+        supabase.from('system_settings').select('value').eq('key', 'staff_read_only').maybeSingle(),
+        supabase.from('system_settings').select('value').eq('key', 'staff_custom_roles').maybeSingle(),
+        supabase.from('system_settings').select('value').eq('key', 'staff_permissions').maybeSingle(),
+      ]);
+      const roNew = { ...((curRo?.value as Record<string, boolean>) || {}) };
       if (isExecRole) roNew[savedStaffId] = true;
       else delete roNew[savedStaffId];
-      await supabase.from('system_settings').upsert({ key: 'staff_read_only', value: roNew }, { onConflict: 'key' });
+
+      const customNew = { ...((curCustom?.value as Record<string, UserRole>) || {}) };
+      if (formData.role === 'supervisor') customNew[savedStaffId] = 'supervisor';
+      else delete customNew[savedStaffId];
+
+      const permsNew = { ...((curPerms?.value as Record<string, UserPermissions>) || {}) };
+      permsNew[savedStaffId] = formPerms;
+
+      await Promise.all([
+        supabase.from('system_settings').upsert({ key: 'staff_read_only', value: roNew }, { onConflict: 'key' }),
+        supabase.from('system_settings').upsert({ key: 'staff_custom_roles', value: customNew }, { onConflict: 'key' }),
+        supabase.from('system_settings').upsert({ key: 'staff_permissions', value: permsNew }, { onConflict: 'key' }),
+      ]);
       setReadOnlyFlags(roNew);
+      setCustomRolesMap(customNew);
+      setPermissionsMap(permsNew);
+
+      // ถ้ากำลังแก้ไขบัญชีที่ล็อกอินอยู่ (หรือบัญชีของตัวเอง) ให้อัปเดต localStorage ด้วย
+      if (savedStaffId === actorId) {
+        try {
+          const saved = JSON.parse(localStorage.getItem('auth_user') || '{}');
+          localStorage.setItem('auth_user', JSON.stringify({ ...saved, role: formData.role, permissions: formPerms }));
+        } catch {}
+      }
     }
 
     // Save Locations for staff / housekeeper
@@ -242,9 +343,10 @@ export default function StaffSettings() {
     fetchData();
   };
 
-  const handleDelete = async (id: string) => {
-    if (!window.confirm('คุณต้องการลบผู้ใช้งานนี้ใช่หรือไม่?')) return;
-    await supabase.from('staff').delete().eq('id', id);
+  const handleDelete = async (staff: Staff) => {
+    if (!canManageRole(actorRole, staff.role)) return;
+    if (!window.confirm(`คุณต้องการลบผู้ใช้งาน "${staff.name}" ใช่หรือไม่?`)) return;
+    await supabase.from('staff').delete().eq('id', staff.id);
     fetchData();
   };
 
@@ -252,202 +354,262 @@ export default function StaffSettings() {
 
   return (
     <div className="space-y-6">
-      <div className="flex justify-between items-center">
-        <h2 className="text-xl font-bold text-slate-800">จัดการผู้ใช้งาน (Staff)</h2>
-        <button 
-          onClick={() => handleOpenModal()}
-          className="bg-emerald-600 text-white px-4 py-2 rounded-xl font-bold hover:bg-emerald-700 transition-colors"
-        >
-          + เพิ่มผู้ใช้งาน
-        </button>
+      <div className="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-3">
+        <div>
+          <h2 className="text-xl font-bold text-slate-800">จัดการผู้ใช้งาน &amp; สิทธิ์การเข้าถึง</h2>
+          {actorRole !== 'admin' && (
+            <p className="text-xs text-amber-700 font-semibold mt-0.5">
+              🛡️ สิทธิ์ของคุณ ({ROLE_LABELS[actorRole] || actorRole}): แสดงและจัดการได้เฉพาะผู้ใช้งานระดับที่ต่ำกว่าตนเองเท่านั้น (ระดับเดียวกันและระดับสูงกว่าจะถูกซ่อน)
+            </p>
+          )}
+        </div>
+        {assignableRoles.length > 0 && (
+          <button
+            onClick={() => handleOpenModal()}
+            className="bg-emerald-600 text-white px-4 py-2 rounded-xl font-bold hover:bg-emerald-700 transition-colors cursor-pointer"
+          >
+            + เพิ่มผู้ใช้งาน
+          </button>
+        )}
       </div>
 
       <div className="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
-        <table className="w-full text-left border-collapse">
-          <thead>
-            <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
-              <th className="p-4 font-bold">ชื่อพนักงาน</th>
-              <th className="p-4 font-bold">รหัส PIN</th>
-              <th className="p-4 font-bold">ระดับสิทธิ์</th>
-              <th className="p-4 font-bold">สถานที่หลัก & สถานที่รอง</th>
-              <th className="p-4 font-bold text-right">จัดการ</th>
-            </tr>
-          </thead>
-          <tbody>
-            {staffList.map(staff => {
-              const allLocs = staffLocations[staff.id] || [];
-              const primLoc = getEffectivePrimary(staff.id);
-              const secLocs = allLocs.filter(l => l !== primLoc);
-              return (
-                <tr key={staff.id} className="border-b border-slate-100 hover:bg-slate-50">
-                  <td className="p-4 font-medium text-slate-800">{staff.name}</td>
-                  <td className="p-4 text-slate-600 font-mono tracking-widest">{staff.pin}</td>
-                  <td className="p-4">
-                    {staff.role === 'executive' || readOnlyFlags[staff.id] ? (
-                      <span className="bg-purple-100 text-purple-900 border border-purple-300 px-2.5 py-1 rounded-md text-xs font-black">
-                        👁️ ผู้บริหาร (ดูอย่างเดียว)
-                      </span>
-                    ) : staff.role === 'admin' ? (
-                      <span className="bg-blue-100 text-blue-800 px-2 py-1 rounded-md text-xs font-bold">แอดมิน / ผู้จัดการ</span>
-                    ) : staff.role === 'manager' ? (
-                      <span className="bg-indigo-100 text-indigo-800 px-2 py-1 rounded-md text-xs font-bold">ผู้จัดการ</span>
-                    ) : staff.role === 'housekeeper' ? (
-                      <span className="bg-teal-100 text-teal-800 px-2 py-1 rounded-md text-xs font-bold">แม่บ้าน</span>
-                    ) : (
-                      <span className="bg-amber-100 text-amber-800 px-2 py-1 rounded-md text-xs font-bold">พนักงาน (Staff)</span>
-                    )}
-                  </td>
-                  <td className="p-4 text-slate-600 text-sm">
-                    {staff.role === 'executive' || readOnlyFlags[staff.id] ? (
-                      <span className="text-purple-700 font-bold text-xs">
-                        👁️ ดูได้ทุกหน้า &amp; ทุกสถานที่ (ล็อกห้ามแก้ไขข้อมูล)
-                      </span>
-                    ) : staff.role === 'staff' ? (
-                      allLocs.length > 0 ? (
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          {primLoc && (
-                            <span className="inline-flex items-center gap-1 bg-indigo-600 text-white px-2.5 py-0.5 rounded-lg text-xs font-black shadow-xs">
-                              ⭐ หลัก: {primLoc}
-                            </span>
-                          )}
-                          {secLocs.map(sec => (
-                            <span key={sec} className="inline-flex items-center gap-1 bg-slate-100 text-slate-700 border border-slate-200 px-2 py-0.5 rounded-lg text-xs font-bold">
-                              รอง: {sec}
-                            </span>
-                          ))}
-                        </div>
-                      ) : (
-                        <span className="text-red-400 font-bold">ยังไม่กำหนด (มองไม่เห็นห้อง)</span>
-                      )
-                    ) : staff.role === 'housekeeper' ? (
-                      allLocs.length > 0 ? (
-                        <span className="font-bold text-teal-700">{allLocs.join(', ')}</span>
-                      ) : (
-                        <span className="text-red-400">ยังไม่กำหนด (มองไม่เห็นห้อง)</span>
-                      )
-                    ) : (
-                      <span className="text-slate-400">- เห็นทุกสถานที่ -</span>
-                    )}
-                  </td>
-                  <td className="p-4 text-right space-x-2">
-                    <button onClick={() => handleOpenModal(staff)} className="text-blue-600 hover:text-blue-800 font-bold text-sm">แก้ไข</button>
-                    <button onClick={() => handleDelete(staff.id)} className="text-red-600 hover:text-red-800 font-bold text-sm">ลบ</button>
-                  </td>
-                </tr>
-              );
-            })}
-            {staffList.length === 0 && (
-              <tr>
-                <td colSpan={5} className="p-8 text-center text-slate-500">ไม่มีข้อมูลพนักงาน</td>
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse">
+            <thead>
+              <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 text-xs sm:text-sm">
+                <th className="p-4 font-bold">ชื่อผู้ใช้งาน</th>
+                <th className="p-4 font-bold">รหัส PIN</th>
+                <th className="p-4 font-bold">ระดับสิทธิ์</th>
+                <th className="p-4 font-bold">ขอบเขตการใช้งาน / สถานที่</th>
+                <th className="p-4 font-bold text-right">จัดการ</th>
               </tr>
-            )}
-          </tbody>
-        </table>
+            </thead>
+            <tbody className="text-sm">
+              {visibleStaffList.map(staff => {
+                const allLocs = staffLocations[staff.id] || [];
+                const primLoc = getEffectivePrimary(staff.id);
+                const secLocs = allLocs.filter(l => l !== primLoc);
+                const roleMeta = ALL_ROLES_ORDERED.find((r) => r.value === staff.role);
+                const effPerms = resolveEffectivePermissions(staff.role, permissionsMap[staff.id]);
+
+                return (
+                  <tr key={staff.id} className="border-b border-slate-100 hover:bg-slate-50">
+                    <td className="p-4 font-bold text-slate-800">{staff.name}</td>
+                    <td className="p-4 text-slate-600 font-mono tracking-widest">{staff.pin}</td>
+                    <td className="p-4">
+                      <span className={`px-2.5 py-1 rounded-md text-xs font-bold border ${roleMeta?.badgeClass || 'bg-slate-100 text-slate-700 border-slate-200'}`}>
+                        {roleMeta?.label || staff.role}
+                      </span>
+                    </td>
+                    <td className="p-4 text-slate-600 text-xs">
+                      {staff.role === 'executive' || readOnlyFlags[staff.id] ? (
+                        <span className="text-purple-700 font-bold">
+                          👁️ ดูได้ 3 หน้าหลัก (ล็อกห้ามแก้ไขข้อมูล)
+                        </span>
+                      ) : staff.role === 'supervisor' ? (
+                        <div className="flex flex-wrap gap-1">
+                          {effPerms.auditOtherReports && (
+                            <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 font-semibold">ออดิทตรวจสอบ</span>
+                          )}
+                          {!effPerms.auditDaily && !effPerms.auditConsolidation && (
+                            <span className="px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200 font-semibold">ซ่อนรายงานเงินสด</span>
+                          )}
+                          {effPerms.auditDaily && (
+                            <span className="px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-200 font-semibold">ดูเงินสดรายวัน</span>
+                          )}
+                          {effPerms.auditConsolidation && (
+                            <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 font-semibold">ดูรวม 4 สาขา</span>
+                          )}
+                          {effPerms.pageSettingsUsers && (
+                            <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 font-semibold">จัดการพนักงานระดับล่าง</span>
+                          )}
+                        </div>
+                      ) : staff.role === 'staff' ? (
+                        allLocs.length > 0 ? (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {primLoc && (
+                              <span className="inline-flex items-center gap-1 bg-indigo-600 text-white px-2.5 py-0.5 rounded-lg text-xs font-black shadow-xs">
+                                ⭐ หลัก: {primLoc}
+                              </span>
+                            )}
+                            {secLocs.map(sec => (
+                              <span key={sec} className="inline-flex items-center gap-1 bg-slate-100 text-slate-700 border border-slate-200 px-2 py-0.5 rounded-lg text-xs font-bold">
+                                รอง: {sec}
+                              </span>
+                            ))}
+                          </div>
+                        ) : (
+                          <span className="text-red-400 font-bold">ยังไม่กำหนด (มองไม่เห็นห้อง)</span>
+                        )
+                      ) : staff.role === 'housekeeper' ? (
+                        allLocs.length > 0 ? (
+                          <span className="font-bold text-teal-700">{allLocs.join(', ')}</span>
+                        ) : (
+                          <span className="text-red-400">ยังไม่กำหนด (มองไม่เห็นห้อง)</span>
+                        )
+                      ) : (
+                        <span className="text-slate-500 font-semibold">เห็นทุกสถานที่และทุกระบบ</span>
+                      )}
+                    </td>
+                    <td className="p-4 text-right space-x-2 whitespace-nowrap">
+                      <button onClick={() => handleOpenModal(staff)} className="text-blue-600 hover:text-blue-800 font-bold text-sm cursor-pointer">แก้ไข</button>
+                      <button onClick={() => handleDelete(staff)} className="text-red-600 hover:text-red-800 font-bold text-sm cursor-pointer">ลบ</button>
+                    </td>
+                  </tr>
+                );
+              })}
+              {visibleStaffList.length === 0 && (
+                <tr>
+                  <td colSpan={5} className="p-8 text-center text-slate-500">ไม่พบผู้ใช้งานในระดับที่สามารถจัดการได้</td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
       </div>
 
       {/* Modal */}
       {isModalOpen && (
         <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl shadow-2xl w-full max-w-md max-h-[92vh] overflow-y-auto">
+          <div className="bg-white rounded-3xl shadow-2xl w-full max-w-lg max-h-[92vh] overflow-y-auto">
             <div className="p-6 border-b border-slate-100 bg-slate-50">
-              <h3 className="text-xl font-bold text-slate-800">{editingStaff ? 'แก้ไขผู้ใช้งาน' : 'เพิ่มผู้ใช้งานใหม่'}</h3>
+              <h3 className="text-xl font-bold text-slate-800">{editingStaff ? 'แก้ไขผู้ใช้งาน & สิทธิ์' : 'เพิ่มผู้ใช้งานใหม่'}</h3>
             </div>
-            
+
             <div className="p-6 space-y-5">
-              <div>
-                <label className="block text-sm font-bold text-slate-700 mb-1">ชื่อพนักงาน</label>
-                <input 
-                  type="text" 
-                  value={formData.name}
-                  onChange={e => setFormData({...formData, name: e.target.value})}
-                  className="w-full p-3 rounded-xl border border-slate-200 focus:border-blue-500 outline-none"
-                  placeholder="เช่น ซอย2 หรือ พนักงานซามีญ่า"
-                />
-              </div>
-
-              <div>
-                <label className="block text-sm font-bold text-slate-700 mb-1">รหัส PIN (4 หลัก)</label>
-                <input 
-                  type="text" 
-                  maxLength={4}
-                  value={formData.pin}
-                  onChange={e => setFormData({...formData, pin: e.target.value.replace(/\D/g, '')})}
-                  className="w-full p-3 rounded-xl border border-slate-200 focus:border-blue-500 outline-none tracking-widest font-mono text-lg"
-                  placeholder="1234"
-                />
-              </div>
-
-              <div>
-                <label className="block text-sm font-bold text-slate-700 mb-2">ระดับสิทธิ์</label>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <label className={`flex items-center gap-2 cursor-pointer p-2.5 rounded-xl border ${formData.role === 'admin' ? 'bg-blue-50 border-blue-400 font-bold' : 'border-slate-200'}`}>
-                    <input 
-                      type="radio" 
-                      name="role" 
-                      value="admin" 
-                      checked={formData.role === 'admin'}
-                      onChange={() => setFormData({...formData, role: 'admin'})}
-                      className="w-4 h-4 text-blue-600"
-                    />
-                    <span className="text-sm text-slate-800">แอดมิน / ผู้จัดการ (แก้ไขได้)</span>
-                  </label>
-                  <label className={`flex items-center gap-2 cursor-pointer p-2.5 rounded-xl border ${formData.role === 'executive' ? 'bg-purple-50 border-purple-400 font-black' : 'border-slate-200'}`}>
-                    <input 
-                      type="radio" 
-                      name="role" 
-                      value="executive" 
-                      checked={formData.role === 'executive'}
-                      onChange={() => setFormData({...formData, role: 'executive'})}
-                      className="w-4 h-4 text-purple-600"
-                    />
-                    <span className="text-sm text-purple-900">👁️ ผู้บริหาร (ดูได้ 3 หน้าหลัก • ห้ามแก้ไข)</span>
-                  </label>
-                  <label className={`flex items-center gap-2 cursor-pointer p-2.5 rounded-xl border ${formData.role === 'staff' ? 'bg-amber-50 border-amber-400 font-bold' : 'border-slate-200'}`}>
-                    <input 
-                      type="radio" 
-                      name="role" 
-                      value="staff" 
-                      checked={formData.role === 'staff'}
-                      onChange={() => setFormData({...formData, role: 'staff'})}
-                      className="w-4 h-4 text-amber-600"
-                    />
-                    <span className="text-sm text-slate-800">พนักงาน (Staff)</span>
-                  </label>
-                  <label className={`flex items-center gap-2 cursor-pointer p-2.5 rounded-xl border ${formData.role === 'housekeeper' ? 'bg-teal-50 border-teal-400 font-bold' : 'border-slate-200'}`}>
-                    <input 
-                      type="radio" 
-                      name="role" 
-                      value="housekeeper" 
-                      checked={formData.role === 'housekeeper'}
-                      onChange={() => setFormData({...formData, role: 'housekeeper'})}
-                      className="w-4 h-4 text-teal-600"
-                    />
-                    <span className="text-sm text-slate-800">แม่บ้าน</span>
-                  </label>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-sm font-bold text-slate-700 mb-1">ชื่อผู้ใช้งาน</label>
+                  <input
+                    type="text"
+                    value={formData.name}
+                    onChange={e => setFormData({ ...formData, name: e.target.value })}
+                    className="w-full p-2.5 rounded-xl border border-slate-200 focus:border-blue-500 outline-none text-sm font-bold"
+                    placeholder="เช่น มกรธวัช หรือ ซอย2"
+                  />
+                </div>
+                <div>
+                  <label className="block text-sm font-bold text-slate-700 mb-1">รหัส PIN (4 หลัก)</label>
+                  <input
+                    type="text"
+                    maxLength={4}
+                    value={formData.pin}
+                    onChange={e => setFormData({ ...formData, pin: e.target.value.replace(/\D/g, '') })}
+                    className="w-full p-2.5 rounded-xl border border-slate-200 focus:border-blue-500 outline-none tracking-widest font-mono text-base font-bold"
+                    placeholder="1234"
+                  />
                 </div>
               </div>
+
+              <div>
+                <label className="block text-sm font-bold text-slate-700 mb-2">
+                  ระดับสิทธิ์ (ลำดับชั้น: สูง → ต่ำ)
+                </label>
+                <div className="grid grid-cols-1 gap-2">
+                  {assignableRoles.map((r) => (
+                    <label
+                      key={r.value}
+                      className={`flex items-start gap-2.5 cursor-pointer p-2.5 rounded-xl border transition-all ${
+                        formData.role === r.value
+                          ? 'bg-slate-900 text-white border-slate-900 shadow-xs'
+                          : 'bg-white border-slate-200 hover:bg-slate-50 text-slate-800'
+                      }`}
+                    >
+                      <input
+                        type="radio"
+                        name="role"
+                        value={r.value}
+                        checked={formData.role === r.value}
+                        onChange={() => handleRoleChange(r.value)}
+                        className="mt-1 w-4 h-4"
+                      />
+                      <div>
+                        <div className="text-xs sm:text-sm font-black">
+                          {r.label} <span className="opacity-60 text-[10px]">(Lv.{ROLE_LEVEL[r.value]})</span>
+                        </div>
+                        <div className={`text-[11px] ${formData.role === r.value ? 'text-slate-300' : 'text-slate-500'}`}>
+                          {r.desc}
+                        </div>
+                      </div>
+                    </label>
+                  ))}
+                </div>
+              </div>
+
+              {/* ส่วนปรับแต่งสิทธิ์เฉพาะบุคคล (แสดงสำหรับ Admin / Manager / Supervisor) */}
+              {(actorRole === 'admin' || actorRole === 'manager') && (formData.role === 'supervisor' || formData.role === 'manager' || formData.role === 'executive') && (
+                <div className="bg-slate-50 p-4 rounded-2xl border border-slate-200 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs sm:text-sm font-black text-slate-800">
+                      🎛️ กำหนดสิทธิ์การเข้าถึงหน้าและรายงาน (ปรับแต่งเองได้)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setFormPerms(getDefaultPermissionsForRole(formData.role))}
+                      className="text-[10px] px-2 py-0.5 rounded bg-white border border-slate-300 font-bold text-slate-600 hover:bg-slate-100 cursor-pointer"
+                    >
+                      คืนค่าเริ่มต้นระดับนี้
+                    </button>
+                  </div>
+
+                  {/* กลุ่ม Audit */}
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] font-black text-indigo-800">📊 แท็บในหน้า Audit &amp; รายงาน</div>
+                    <div className="grid grid-cols-1 gap-1.5">
+                      {PERMISSION_LABELS.filter((p) => p.group === 'audit').map((p) => (
+                        <label key={p.key} className="flex items-center gap-2 bg-white px-2.5 py-1.5 rounded-lg border border-slate-200 cursor-pointer text-xs">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(formPerms[p.key])}
+                            onChange={(e) => setFormPerms((prev) => ({ ...prev, [p.key]: e.target.checked }))}
+                            className="w-4 h-4 accent-indigo-600"
+                          />
+                          <span className={`font-bold ${formPerms[p.key] ? 'text-slate-900' : 'text-slate-400 line-through'}`}>
+                            {p.label}
+                          </span>
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* กลุ่มหน้าอื่นๆ และจัดการผู้ใช้ */}
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] font-black text-emerald-800">🖥️ หน้าการทำงานและการจัดการผู้ใช้งาน</div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                      {PERMISSION_LABELS.filter((p) => p.group !== 'audit').map((p) => (
+                        <label key={p.key} className="flex items-center gap-2 bg-white px-2.5 py-1.5 rounded-lg border border-slate-200 cursor-pointer text-[11px]">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(formPerms[p.key])}
+                            onChange={(e) => setFormPerms((prev) => ({ ...prev, [p.key]: e.target.checked }))}
+                            className="w-3.5 h-3.5 accent-emerald-600"
+                          />
+                          <span className={`font-bold ${formPerms[p.key] ? 'text-slate-900' : 'text-slate-400'}`}>
+                            {p.label}
+                          </span>
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              )}
 
               {formData.role === 'executive' && (
                 <div className="bg-purple-50 p-4 rounded-2xl border border-purple-200 text-xs text-purple-900 space-y-1">
                   <div className="font-black text-sm">👁️ สิทธิ์สำหรับผู้บริหาร (Read-Only 100%)</div>
-                  <p>
-                    • เข้าเปิดดูข้อมูลได้เฉพาะ 3 หน้าหลัก (Dashboard, Audit &amp; รายงานการเงิน, Check-in) และดูได้ทุกสถานที่
-                  </p>
-                  <p>
-                    • ระบบจะล็อกไม่ให้กดเพิ่ม แก้ไข ลบ เช็คอิน เช็คเอาท์ เปิด/ปิดกะ หรือปรับเปลี่ยนข้อมูลใดๆ ในระบบโดยเด็ดขาด
-                  </p>
+                  <p>• เข้าเปิดดูข้อมูลได้ตามสิทธิ์ที่กำหนด และระบบจะล็อกไม่ให้แก้ไข เช็คอิน/เอาท์ หรือปรับเปลี่ยนข้อมูลการเงิน</p>
                 </div>
               )}
 
               {formData.role === 'staff' && (
                 <div className="space-y-4">
-                  {/* 1. Primary Location (เลือกได้ 1 แห่งเท่านั้น) */}
                   <div className="bg-indigo-50 p-4 rounded-2xl border border-indigo-200">
                     <label className="block text-sm font-black text-indigo-900 mb-1">
                       ⭐ 1. สถานที่หลักประจำตัวของพนักงาน (เลือกได้ 1 แห่งเท่านั้น)
                     </label>
                     <p className="text-xs text-indigo-700 mb-2.5">
-                      เมื่อล็อกอิน ระบบจะล็อกให้เปิดกะที่สถานที่หลักนี้ และเปิดหน้ากระดานสถานที่หลักขึ้นมาให้อัตโนมัติเพื่อไม่ให้กดผิดสถานที่
+                      เมื่อล็อกอิน ระบบจะล็อกให้เปิดกะที่สถานที่หลักนี้ และเปิดหน้ากระดานสถานที่หลักขึ้นมาให้อัตโนมัติ
                     </p>
                     <div className="flex flex-wrap gap-2">
                       {locations.map(loc => {
@@ -472,14 +634,10 @@ export default function StaffSettings() {
                     </div>
                   </div>
 
-                  {/* 2. Secondary Locations (เลือกได้หลายแห่ง) */}
                   <div className="bg-amber-50 p-4 rounded-2xl border border-amber-200">
                     <label className="block text-sm font-bold text-amber-900 mb-1">
                       📍 2. สถานที่รองที่อนุญาตให้ดูสถานะห้อง / จองข้ามสถานที่ได้ (ถ้ามี)
                     </label>
-                    <p className="text-xs text-amber-700 mb-2.5">
-                      คลิกเลือกสถานที่รองที่อนุญาตให้พนักงานคนนี้กดสลับดูห้องและรับจองข้ามสถานที่ (โอน/บัตร/ยังไม่ชำระ) ได้
-                    </p>
                     <div className="flex flex-wrap gap-2">
                       {locations.map(loc => {
                         const isPrimary = primaryLocation === loc;
@@ -538,13 +696,13 @@ export default function StaffSettings() {
 
             <div className="p-4 border-t border-slate-100 bg-slate-50 flex justify-end gap-3">
               <button type="button" onClick={() => setIsModalOpen(false)}
-                className="px-5 py-2.5 rounded-xl font-bold text-slate-600 hover:bg-slate-200 transition-colors"
+                className="px-5 py-2.5 rounded-xl font-bold text-slate-600 hover:bg-slate-200 transition-colors cursor-pointer"
               >
                 ยกเลิก
               </button>
-              <button 
+              <button
                 onClick={handleSave}
-                className="px-5 py-2.5 rounded-xl font-bold bg-blue-600 text-white hover:bg-blue-700 transition-colors shadow-sm"
+                className="px-5 py-2.5 rounded-xl font-bold bg-blue-600 text-white hover:bg-blue-700 transition-colors shadow-sm cursor-pointer"
               >
                 บันทึกข้อมูล
               </button>

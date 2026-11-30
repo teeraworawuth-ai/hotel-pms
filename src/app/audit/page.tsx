@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { useSimulatedTime } from "@/contexts/SimulatedTimeContext";
 import { useShift } from "@/contexts/ShiftContext";
+import { resolveEffectivePermissions } from "@/lib/permissions";
 import DailyReport from "./DailyReport";
 import CashConsolidationView from "./CashConsolidationView";
 import BookingAdvanceReportView from "./BookingAdvanceReportView";
@@ -29,21 +30,60 @@ export default function AuditPage() {
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   // ตั้งค่าเริ่มต้นเป็นเมื่อวาน (-1 = 24 พ.ย. 2569) เมื่อวันนี้ยังไม่มีการปิดกะ
   const [dateOffset, setDateOffset] = useState<number>(-1);
+  const [canViewDaily, setCanViewDaily] = useState<boolean>(true);
+  const [canViewConsolidation, setCanViewConsolidation] = useState<boolean>(true);
+  const [canViewOthers, setCanViewOthers] = useState<boolean>(true);
 
   useEffect(() => {
     if (typeof window !== "undefined") {
+      let allowDaily = true;
+      let allowConsol = true;
+      let allowOthers = true;
+      try {
+        const saved = localStorage.getItem("auth_user");
+        if (saved) {
+          const parsed = JSON.parse(saved);
+          const role = String(parsed?.role || "staff").toLowerCase();
+          const perms = resolveEffectivePermissions(role, parsed?.permissions);
+          allowDaily = perms.auditDaily;
+          allowConsol = perms.auditConsolidation;
+          allowOthers = perms.auditOtherReports;
+        }
+      } catch {}
+
+      setCanViewDaily(allowDaily);
+      setCanViewConsolidation(allowConsol);
+      setCanViewOthers(allowOthers);
+
       const params = new URLSearchParams(window.location.search);
-      const tabParam = params.get("tab");
+      const tabParam = params.get("tab") as AuditTab | null;
+
+      const isAllowedTab = (t: AuditTab) => {
+        if (t === "daily") return allowDaily;
+        if (t === "consolidation") return allowConsol;
+        return allowOthers;
+      };
+
+      const pickFallback = (): AuditTab => {
+        if (allowDaily) return "daily";
+        if (allowConsol) return "consolidation";
+        return "booking";
+      };
+
       if (
-        tabParam === "daily" ||
-        tabParam === "consolidation" ||
-        tabParam === "booking" ||
-        tabParam === "activity_log" ||
-        tabParam === "guest" ||
-        tabParam === "anomaly" ||
-        tabParam === "history"
+        tabParam &&
+        (tabParam === "daily" ||
+          tabParam === "consolidation" ||
+          tabParam === "booking" ||
+          tabParam === "activity_log" ||
+          tabParam === "guest" ||
+          tabParam === "anomaly" ||
+          tabParam === "history") &&
+        isAllowedTab(tabParam)
       ) {
         setActiveTab(tabParam);
+      } else if (!isAllowedTab("daily")) {
+        setActiveTab(pickFallback());
       }
     }
   }, []);
@@ -76,33 +116,38 @@ export default function AuditPage() {
         </a>
       </header>
 
-      {/* Tabs (แบบที่ 1: 2 ปุ่มหลัก + 1 ดรอปดาวน์รายงานอื่นๆ) */}
+      {/* Tabs (แบบที่ 1: 2 ปุ่มหลัก + 1 ดรอปดาวน์รายงานอื่นๆ — ซ่อนปุ่มตามสิทธิ์ผู้ใช้งาน) */}
       <div className="no-print flex flex-wrap sm:flex-nowrap items-center gap-1.5 bg-white rounded-xl shadow-sm border border-slate-200 p-1.5 relative">
-        <button
-          onClick={() => {
-            setActiveTab("daily");
-            setMoreMenuOpen(false);
-          }}
-          className={`flex-1 py-2.5 px-4 rounded-lg text-sm font-bold whitespace-nowrap transition-colors cursor-pointer ${
-            activeTab === "daily" ? "bg-emerald-600 text-white shadow-xs" : "text-slate-700 hover:bg-slate-50"
-          }`}
-        >
-          📊 รายงานเงินสดประจำวัน
-        </button>
+        {canViewDaily && (
+          <button
+            onClick={() => {
+              setActiveTab("daily");
+              setMoreMenuOpen(false);
+            }}
+            className={`flex-1 py-2.5 px-4 rounded-lg text-sm font-bold whitespace-nowrap transition-colors cursor-pointer ${
+              activeTab === "daily" ? "bg-emerald-600 text-white shadow-xs" : "text-slate-700 hover:bg-slate-50"
+            }`}
+          >
+            📊 รายงานเงินสดประจำวัน
+          </button>
+        )}
 
-        <button
-          onClick={() => {
-            setActiveTab("consolidation");
-            setMoreMenuOpen(false);
-          }}
-          className={`flex-1 py-2.5 px-4 rounded-lg text-sm font-bold whitespace-nowrap transition-colors cursor-pointer ${
-            activeTab === "consolidation" ? "bg-indigo-600 text-white shadow-xs" : "text-slate-700 hover:bg-slate-50"
-          }`}
-        >
-          💼 รวมเงินสด 3 สาขา &amp; ฝากธนาคาร
-        </button>
+        {canViewConsolidation && (
+          <button
+            onClick={() => {
+              setActiveTab("consolidation");
+              setMoreMenuOpen(false);
+            }}
+            className={`flex-1 py-2.5 px-4 rounded-lg text-sm font-bold whitespace-nowrap transition-colors cursor-pointer ${
+              activeTab === "consolidation" ? "bg-indigo-600 text-white shadow-xs" : "text-slate-700 hover:bg-slate-50"
+            }`}
+          >
+            💼 รวมเงินสด 4 สาขา &amp; ฝากธนาคาร
+          </button>
+        )}
 
-        <div className="relative flex-1">
+        {canViewOthers && (
+          <div className="relative flex-1">
           <button
             type="button"
             onClick={() => setMoreMenuOpen((o) => !o)}
@@ -140,7 +185,8 @@ export default function AuditPage() {
               ))}
             </div>
           )}
-        </div>
+          </div>
+        )}
       </div>
 
       {/* Date Dropdown (เฉพาะแท็บรายงานรายวัน) */}
@@ -179,16 +225,16 @@ export default function AuditPage() {
         </div>
       )}
 
-      {/* Content */}
+      {/* Content (ตรวจสิทธิ์ก่อนเรนเดอร์ทุกครั้ง) */}
       <div id="audit-page-content" className="mt-6 print:mt-0">
-        {activeTab === "daily" && <DailyReport dateOffset={dateOffset} onChangeDateOffset={setDateOffset} />}
-        {activeTab === "consolidation" && <CashConsolidationView dateOffset={dateOffset} />}
-        {activeTab === "booking" && <BookingAdvanceReportView dateOffset={dateOffset} />}
-        {activeTab === "guest" && <GuestReport dateOffset={dateOffset} />}
-        {activeTab === "anomaly" && <HousekeepingOvertime dateOffset={dateOffset} />}
-        {activeTab === "anomaly" && <AnomalyReport dateOffset={dateOffset} />}
-        {activeTab === "history" && <AnomalyHistory dateOffset={dateOffset} />}
-        {activeTab === "activity_log" && <ActivityLogView />}
+        {activeTab === "daily" && canViewDaily && <DailyReport dateOffset={dateOffset} onChangeDateOffset={setDateOffset} />}
+        {activeTab === "consolidation" && canViewConsolidation && <CashConsolidationView dateOffset={dateOffset} />}
+        {activeTab === "booking" && canViewOthers && <BookingAdvanceReportView dateOffset={dateOffset} />}
+        {activeTab === "guest" && canViewOthers && <GuestReport dateOffset={dateOffset} />}
+        {activeTab === "anomaly" && canViewOthers && <HousekeepingOvertime dateOffset={dateOffset} />}
+        {activeTab === "anomaly" && canViewOthers && <AnomalyReport dateOffset={dateOffset} />}
+        {activeTab === "history" && canViewOthers && <AnomalyHistory dateOffset={dateOffset} />}
+        {activeTab === "activity_log" && canViewOthers && <ActivityLogView />}
       </div>
     </div>
   );

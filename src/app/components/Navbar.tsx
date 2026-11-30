@@ -4,6 +4,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useState, useEffect } from "react";
 import ShiftManager from "./ShiftManager";
+import { UserPermissions, canAccessPath, resolveEffectivePermissions } from "@/lib/permissions";
 
 const navLinks = [
   { href: "/", label: "Dashboard" },
@@ -22,6 +23,7 @@ export default function Navbar() {
 
   const [mounted, setMounted] = useState(false);
   const [userRole, setUserRole] = useState<string | null>(null);
+  const [userPerms, setUserPerms] = useState<UserPermissions | undefined>(undefined);
   
   useEffect(() => {
     setMounted(true);
@@ -30,7 +32,9 @@ export default function Navbar() {
       try {
         const parsed = JSON.parse(saved);
         if (parsed && parsed.role) {
-          setUserRole(String(parsed.role).toLowerCase());
+          const r = String(parsed.role).toLowerCase();
+          setUserRole(r);
+          setUserPerms(resolveEffectivePermissions(r, parsed.permissions));
         }
       } catch (e) {}
     }
@@ -72,13 +76,8 @@ export default function Navbar() {
           {/* Desktop Menu */}
           <nav className="hidden md:flex space-x-5 text-sm">
             {navLinks.filter((link) => {
-              if (userRole === "executive") {
-                return link.href === "/" || link.href === "/audit" || link.href === "/checkin";
-              }
-              if (userRole === "staff") {
-                return link.href === "/checkin";
-              }
-              return true;
+              if (!userRole) return true;
+              return canAccessPath(link.href, userRole, userPerms);
             }).map((link) => {
               const isActive =
                 link.href === "/"
@@ -144,13 +143,8 @@ export default function Navbar() {
         <div className="md:hidden border-t border-white/20 bg-white/95 backdrop-blur-sm shadow-lg">
           <nav className="flex flex-col px-4 py-3 space-y-1">
             {navLinks.filter((link) => {
-              if (userRole === "executive") {
-                return link.href === "/" || link.href === "/audit" || link.href === "/checkin";
-              }
-              if (userRole === "staff") {
-                return link.href === "/checkin";
-              }
-              return true;
+              if (!userRole) return true;
+              return canAccessPath(link.href, userRole, userPerms);
             }).map((link) => {
               const isActive =
                 link.href === "/"

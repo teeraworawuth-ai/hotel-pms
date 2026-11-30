@@ -190,6 +190,7 @@ type LocationReportSnapshot = {
   crossLocCollectedByHere: TransferCardReportItem[];
   liveShiftSections?: ShiftSectionData[];
   mgrBroughtForward?: number;
+  mgrNetShiftsOverride?: number;
   mgrOutExpenseOverride?: number;
   mgrBankDeposit?: number;
 };
@@ -266,8 +267,9 @@ export default function DailyReport({
   const [shiftEditCloseSent, setShiftEditCloseSent] = useState("");
   const [shiftEditCarriedOut, setShiftEditCarriedOut] = useState("");
 
-  // Form states for Manager Cash Box Edit Modal (Boxes 1, 3, 4)
+  // Form states for Manager Cash Box Edit Modal (Boxes 1, 2, 3, 4)
   const [mgrEditBrought, setMgrEditBrought] = useState("");
+  const [mgrEditNetShifts, setMgrEditNetShifts] = useState("");
   const [mgrEditOutExp, setMgrEditOutExp] = useState("");
   const [mgrEditBankDep, setMgrEditBankDep] = useState("");
 
@@ -532,7 +534,7 @@ export default function DailyReport({
       let loadedAuditEdits: Record<string, AuditEditEntry> = {};
       const mgrBoxSettingsMap: Record<
         string,
-        Record<string, { broughtOverride?: number | null; outExpOverride?: number | null; bankDeposit?: number }>
+        Record<string, { broughtOverride?: number | null; netShiftsOverride?: number | null; outExpOverride?: number | null; bankDeposit?: number }>
       > = {};
 
       (settingsRes.data || []).forEach((row: any) => {
@@ -1556,15 +1558,19 @@ export default function DailyReport({
             if (boxD?.broughtOverride != null) {
               runningMgrCash = Number(boxD.broughtOverride);
             }
-            const dayNetSent = locPriorHandovers
-              .filter((h) => h.business_date === d)
-              .reduce((s, h) => s + Number(h.actual_amount || 0), 0);
+            const dayNetSent = boxD?.netShiftsOverride != null
+              ? Number(boxD.netShiftsOverride)
+              : locPriorHandovers
+                  .filter((h) => h.business_date === d)
+                  .reduce((s, h) => s + Number(h.actual_amount || 0), 0);
             const dayOutExp = Number(boxD?.outExpOverride ?? 0);
             const dayBankDep = Number(boxD?.bankDeposit ?? 0);
             runningMgrCash = runningMgrCash + dayNetSent - dayOutExp - dayBankDep;
           });
           mgrBroughtForward = runningMgrCash;
         }
+        const mgrNetShiftsOverride =
+          todayMgrBoxSetting.netShiftsOverride != null ? Number(todayMgrBoxSetting.netShiftsOverride) : undefined;
         const mgrOutExpenseOverride =
           todayMgrBoxSetting.outExpOverride != null ? Number(todayMgrBoxSetting.outExpOverride) : undefined;
         const mgrBankDeposit =
@@ -2185,6 +2191,7 @@ export default function DailyReport({
           crossLocCollectedByHere,
           liveShiftSections,
           mgrBroughtForward,
+          mgrNetShiftsOverride,
           mgrOutExpenseOverride,
           mgrBankDeposit,
         };
@@ -3083,6 +3090,7 @@ export default function DailyReport({
   const openManagerBoxEditModal = (target: ManagerBoxEditTarget) => {
     setEditingManagerBox(target);
     setMgrEditBrought(String(target.mgrBrought || 0));
+    setMgrEditNetShifts(String(target.mgrNetShifts || 0));
     setMgrEditOutExp(String(target.mgrOutExp || 0));
     setMgrEditBankDep(String(target.mgrBankDep || 0));
     setEditError("");
@@ -3101,6 +3109,7 @@ export default function DailyReport({
 
     const t = editingManagerBox;
     const newBrought = Number(mgrEditBrought || 0);
+    const newNetShifts = Number(mgrEditNetShifts || 0);
     const newOutExp = Math.max(0, Number(mgrEditOutExp || 0));
     const newBankDep = Math.max(0, Number(mgrEditBankDep || 0));
 
@@ -3109,16 +3118,28 @@ export default function DailyReport({
       const newAuditEntries: Record<string, AuditEditEntry> = {};
       const changeParts: string[] = [];
 
+      const { data: existingBox } = await supabase
+        .from("system_settings")
+        .select("value")
+        .eq("key", `mgr_cash_box_${selectedLocation}_${businessDateStr}`)
+        .maybeSingle();
+
+      const nextBoxValue: any = {
+        ...(existingBox?.value || {}),
+        broughtOverride: newBrought,
+        outExpOverride: newOutExp,
+        bankDeposit: newBankDep,
+        updatedBy: editorName,
+        updatedAt: nowIso,
+      };
+      if (newNetShifts !== t.mgrNetShifts || existingBox?.value?.netShiftsOverride != null) {
+        nextBoxValue.netShiftsOverride = newNetShifts;
+      }
+
       await supabase.from("system_settings").upsert(
         {
           key: `mgr_cash_box_${selectedLocation}_${businessDateStr}`,
-          value: {
-            broughtOverride: newBrought,
-            outExpOverride: newOutExp,
-            bankDeposit: newBankDep,
-            updatedBy: editorName,
-            updatedAt: nowIso,
-          },
+          value: nextBoxValue,
         },
         { onConflict: "key" }
       );
@@ -3131,6 +3152,15 @@ export default function DailyReport({
           editedAt: nowIso,
         };
         changeParts.push(`1. ยกมา ${t.mgrBrought.toLocaleString()} -> ${newBrought.toLocaleString()} ฿`);
+      }
+      if (newNetShifts !== t.mgrNetShifts) {
+        newAuditEntries[`mgr_${selectedLocation}_box2`] = {
+          oldDisplay: `+${t.mgrNetShifts.toLocaleString()}`,
+          newDisplay: `+${newNetShifts.toLocaleString()}`,
+          editorName,
+          editedAt: nowIso,
+        };
+        changeParts.push(`2. รับสุทธิ +${t.mgrNetShifts.toLocaleString()} -> +${newNetShifts.toLocaleString()} ฿`);
       }
       if (newOutExp !== t.mgrOutExp) {
         newAuditEntries[`mgr_${selectedLocation}_box3`] = {
@@ -3706,13 +3736,14 @@ export default function DailyReport({
         );
       })()}
 
-      {/* ===================== Modal 3: แก้ไขกล่องเงินสดสะสมผู้จัดการ (กล่อง 1, 3, 4) ===================== */}
+      {/* ===================== Modal 3: แก้ไขกล่องเงินสดสะสมผู้จัดการ (กล่อง 1, 2, 3, 4) ===================== */}
       {editingManagerBox && (() => {
         const t = editingManagerBox;
         const currBrought = Number(mgrEditBrought || 0);
+        const currNetShifts = Number(mgrEditNetShifts || 0);
         const currOutExp = Math.max(0, Number(mgrEditOutExp || 0));
         const currBankDep = Math.max(0, Number(mgrEditBankDep || 0));
-        const currCarried = currBrought + t.mgrNetShifts - currOutExp - currBankDep;
+        const currCarried = currBrought + currNetShifts - currOutExp - currBankDep;
 
         return (
           <div className="fixed inset-0 z-[130] bg-slate-900/65 backdrop-blur-xs flex items-center justify-center p-3">
@@ -3753,9 +3784,15 @@ export default function DailyReport({
                   />
                 </div>
 
-                <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-2.5 flex items-center justify-between">
-                  <span className="font-bold text-emerald-950">2. รับสุทธิจากกะวันนี้:</span>
-                  <b className="text-sm font-black text-emerald-700">+{t.mgrNetShifts.toLocaleString()} ฿</b>
+                <div>
+                  <label className="block font-bold text-emerald-900 mb-1">2. รับสุทธิจากพนักงานวันนี้ (฿)</label>
+                  <input
+                    type="number"
+                    inputMode="numeric"
+                    value={mgrEditNetShifts}
+                    onChange={(e) => setMgrEditNetShifts(e.target.value)}
+                    className="w-full p-2 rounded-xl border border-emerald-300 bg-emerald-50/40 font-black text-emerald-800 text-sm"
+                  />
                 </div>
 
                 <div>

@@ -28,6 +28,28 @@ type Room = {
 
 export default function SettingsPage() {
   const [activeTab, setActiveTab] = useState<'rooms' | 'pos' | 'tuya' | 'rate-plans' | 'extras' | 'staff'>('rate-plans');
+  const [canManageSystem, setCanManageSystem] = useState(true);
+  const [canManageUsers, setCanManageUsers] = useState(true);
+
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem('auth_user');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        const role = String(parsed?.role || 'staff').toLowerCase();
+        if (role !== 'admin') {
+          const perms = parsed?.permissions;
+          const sys = perms ? Boolean(perms.pageSettingsSystem) : role === 'manager';
+          const usr = perms ? Boolean(perms.pageSettingsUsers) : (role === 'manager' || role === 'supervisor');
+          setCanManageSystem(sys);
+          setCanManageUsers(usr);
+          if (!sys && usr) {
+            setActiveTab('staff');
+          }
+        }
+      }
+    } catch {}
+  }, []);
   
   const [rooms, setRooms] = useState<Room[]>([]);
   const [loading, setLoading] = useState(true);
@@ -327,36 +349,42 @@ export default function SettingsPage() {
           <p className="text-slate-500 mt-2">ตั้งค่าห้องพัก, แผนราคา, บัญชีธนาคารรับโอน และจัดการผู้ใช้งาน</p>
         </div>
                 <div className="flex gap-2 bg-slate-100 p-1 rounded-xl overflow-x-auto">
-          <button 
-            onClick={() => setActiveTab('rooms')} 
-            className={`whitespace-nowrap px-6 py-2.5 rounded-lg font-bold text-sm transition-all ${activeTab === 'rooms' ? 'bg-white text-blue-600 shadow-sm' : 'text-slate-500 hover:text-slate-800'}`}
-          >
-            ตั้งค่าห้องพัก
-          </button>
-          <button 
-            onClick={() => setActiveTab('rate-plans')} 
-            className={`whitespace-nowrap px-6 py-2.5 rounded-lg font-bold text-sm transition-all ${activeTab === 'rate-plans' ? 'bg-white text-blue-600 shadow-sm' : 'text-slate-500 hover:text-slate-800'}`}
-          >
-            แผนราคา (Rate Plans)
-          </button>
-          <button 
-            onClick={() => setActiveTab('pos')} 
-            className={`whitespace-nowrap px-6 py-2.5 rounded-lg font-bold text-sm transition-all ${activeTab === 'pos' ? 'bg-white text-blue-600 shadow-sm' : 'text-slate-500 hover:text-slate-800'}`}
-          >
-            🏦 บัญชีธนาคาร
-          </button>
-          <button 
-            onClick={() => setActiveTab('tuya')} 
-            className={`whitespace-nowrap px-6 py-2.5 rounded-lg font-bold text-sm transition-all ${activeTab === 'tuya' ? 'bg-white text-blue-600 shadow-sm' : 'text-slate-500 hover:text-slate-800'}`}
-          >
-            ตั้งค่าคีย์ Tuya
-          </button>
+          {canManageSystem && (
+            <>
+              <button 
+                onClick={() => setActiveTab('rooms')} 
+                className={`whitespace-nowrap px-6 py-2.5 rounded-lg font-bold text-sm transition-all ${activeTab === 'rooms' ? 'bg-white text-blue-600 shadow-sm' : 'text-slate-500 hover:text-slate-800'}`}
+              >
+                ตั้งค่าห้องพัก
+              </button>
+              <button 
+                onClick={() => setActiveTab('rate-plans')} 
+                className={`whitespace-nowrap px-6 py-2.5 rounded-lg font-bold text-sm transition-all ${activeTab === 'rate-plans' ? 'bg-white text-blue-600 shadow-sm' : 'text-slate-500 hover:text-slate-800'}`}
+              >
+                แผนราคา (Rate Plans)
+              </button>
+              <button 
+                onClick={() => setActiveTab('pos')} 
+                className={`whitespace-nowrap px-6 py-2.5 rounded-lg font-bold text-sm transition-all ${activeTab === 'pos' ? 'bg-white text-blue-600 shadow-sm' : 'text-slate-500 hover:text-slate-800'}`}
+              >
+                🏦 บัญชีธนาคาร
+              </button>
+              <button 
+                onClick={() => setActiveTab('tuya')} 
+                className={`whitespace-nowrap px-6 py-2.5 rounded-lg font-bold text-sm transition-all ${activeTab === 'tuya' ? 'bg-white text-blue-600 shadow-sm' : 'text-slate-500 hover:text-slate-800'}`}
+              >
+                ตั้งค่าคีย์ Tuya
+              </button>
+            </>
+          )}
+          {canManageUsers && (
             <button 
               onClick={() => setActiveTab('staff')} 
               className={`whitespace-nowrap px-6 py-2.5 rounded-lg font-bold text-sm transition-all ${activeTab === 'staff' ? 'bg-white text-blue-600 shadow-sm' : 'text-slate-500 hover:text-slate-800'}`}
             >
               จัดการผู้ใช้งาน (Staff)
             </button>
+          )}
         </div>
       </header>
 
