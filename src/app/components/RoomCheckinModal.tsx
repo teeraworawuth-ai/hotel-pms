@@ -85,6 +85,10 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
     mode: 'fresh' | 'reserved';
     type?: 'overnight' | 'short_stay';
   } | null>(null);
+  // State สำหรับแจ้งเตือนกรณี Walk-in / จองภายในวันหลังเที่ยงคืน (00:00 - 06:44 น.)
+  const [pendingMidnightWarning, setPendingMidnightWarning] = useState<{
+    isReservationForToday: boolean;
+  } | null>(null);
   const customerSigPadRef = useRef<SignaturePadHandle>(null);
 
   // State สำหรับแก้ไขประวัติชำระเงินเดิมในหน้านี้
@@ -1241,10 +1245,44 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
            const coDateStr = `${coDate.getFullYear()}-${String(coDate.getMonth() + 1).padStart(2, '0')}-${String(coDate.getDate()).padStart(2, '0')}`;
            const newCheckout = new Date(coTime);
            newCheckout.setDate(newCheckout.getDate() + 1);
-           const addRate = Number(room.price_night || 0);
 
-           // 1. Void ค่าปรับออกช้า (คง amount เดิมไว้ แต่เปลี่ยน category)
-           await supabase.from('ledger_transactions').update({ category: 'ค่าปรับออกช้า (Voided)' }).eq('booking_id', room.booking_id).eq('category', 'ค่าปรับออกช้า');
+           // คำนวณราคาคืนที่บังคับพักต่อตาม Smart Pricing ของวันที่ coDateStr (ถ้าไม่มีให้ใช้ price_night ปกติ)
+           let addRate = Number(room.price_night || 0);
+           if (room.room_type) {
+             const { data: daySetting } = await supabase
+               .from('daily_pricing_settings')
+               .select('rate_plan_id')
+               .eq('target_date', coDateStr)
+               .maybeSingle();
+             let planId = daySetting?.rate_plan_id;
+             if (!planId && ratePlans.length > 0) {
+               const weekdayPlan = ratePlans.find(p => p.name.toLowerCase().includes('weekday'));
+               planId = weekdayPlan ? weekdayPlan.id : ratePlans[0].id;
+             }
+             if (planId) {
+               const { data: calRow } = await supabase
+                 .from('rate_plan_calendar')
+                 .select('price')
+                 .eq('rate_plan_id', planId)
+                 .eq('room_type', room.room_type)
+                 .eq('target_date', coDateStr)
+                 .maybeSingle();
+               if (calRow?.price != null) {
+                 addRate = Number(calRow.price);
+               } else {
+                 const { data: baseRow } = await supabase
+                   .from('rate_plan_room_types')
+                   .select('base_price')
+                   .eq('rate_plan_id', planId)
+                   .eq('room_type', room.room_type)
+                   .maybeSingle();
+                 if (baseRow?.base_price != null) addRate = Number(baseRow.base_price);
+               }
+             }
+           }
+
+           // 1. ลบรายการค่าปรับออกช้าที่ระบบสร้างไว้อัตโนมัติออกทั้งหมด (ไม่มีร่องรอยการแก้ไขโดยคน)
+           await supabase.from('ledger_transactions').delete().eq('booking_id', room.booking_id).eq('category', 'ค่าปรับออกช้า');
 
            // 2. หากมีตาราง booking_daily_rates ให้เพิ่มแถวของคืนที่บังคับพักต่อด้วย (กันซ้ำด้วย target_date)
            const { data: existRates } = await supabase
@@ -1431,7 +1469,9 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
     let checkoutDate = new Date(startDate);
 
     if (type === 'overnight') {
-      checkoutDate = getNextNoon(startDate, Number(nights) || 0);
+      // ยึดวันเช็คเอาท์ตามรอบบัญชี 06:45 น. (displayDate) เพื่อไม่ให้เช็คอินหลังเที่ยงคืน (00:00-06:44) นับวันออกคลาดเคลื่อน
+      const checkoutBaseDate = (dateOffset === 0 && !effectiveIsReservationForToday) ? displayDate : startDate;
+      checkoutDate = getNextNoon(checkoutBaseDate, Number(nights) || 0);
     } else {
       checkoutDate = new Date(startDate.getTime() + (Number(hours) || 1) * 60 * 60 * 1000);
     }
@@ -5294,6 +5334,10 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
                               }, 50);
                               return;
                             }
+                            if (!isExistingBooking && activeTab === 'overnight' && timeBand === 'late_night') {
+                              setPendingMidnightWarning({ isReservationForToday: false });
+                              return;
+                            }
                             setPendingSignatureCheckin({ mode: 'fresh', type: activeTab });
                           } else {
                             handleCheckIn(activeTab);
@@ -5313,7 +5357,13 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
                       {dateOffset === 0 && activeTab === 'overnight' && (
                         <button 
                           type="button"
-                          onClick={() => handleCheckIn(activeTab, true)} 
+                          onClick={() => {
+                            if (!isExistingBooking && timeBand === 'late_night') {
+                              setPendingMidnightWarning({ isReservationForToday: true });
+                              return;
+                            }
+                            handleCheckIn(activeTab, true);
+                          }} 
                           disabled={loading}
                           className="w-full py-2.5 text-slate-600 hover:text-indigo-700 hover:bg-indigo-50 border border-slate-200 rounded-xl text-xs font-bold transition-all"
                         >
@@ -5677,6 +5727,77 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
           onConfirmed={() => { setShowCheckoutSummary(false); handleCheckOut(true); }}
         />
       )}
+
+      {/* ================= โมดัลแจ้งเตือนกรณีเช็คอิน/จองหลังเที่ยงคืน (00:00 - 06:44 น.) ================= */}
+      {pendingMidnightWarning && (() => {
+        const nowTimeDisp = getNow().toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit' });
+        const bizDateDisp = displayDate.toLocaleDateString('th-TH', { day: 'numeric', month: 'short', year: '2-digit' });
+        const expectedOutDate = getNextNoon(displayDate, Number(nights) || 1);
+        const expectedOutDisp = expectedOutDate.toLocaleDateString('th-TH', { day: 'numeric', month: 'short', year: '2-digit' });
+        const isOneNight = (Number(nights) || 1) === 1;
+        return (
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="fixed inset-0 z-[105] bg-slate-900/75 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="bg-white rounded-3xl max-w-md w-full p-5 sm:p-6 shadow-2xl border-2 border-amber-300 space-y-4 animate-in fade-in zoom-in-95 duration-150"
+            >
+              <div className="flex items-start gap-3">
+                <div className="w-11 h-11 rounded-2xl bg-amber-100 text-amber-700 flex items-center justify-center text-2xl shrink-0">
+                  🌙
+                </div>
+                <div>
+                  <h3 className="text-base font-black text-slate-900">
+                    แจ้งเตือนการเข้าพักหลังเที่ยงคืน
+                  </h3>
+                  <p className="text-xs text-amber-800 font-bold mt-0.5">
+                    เวลาปัจจุบัน {nowTimeDisp} น. ยังอยู่ในรอบบัญชีวันที่ {bizDateDisp} (ตัดรอบ 06:45 น.)
+                  </p>
+                </div>
+              </div>
+
+              <div className="bg-amber-50/80 border border-amber-200 rounded-2xl p-3.5 text-xs text-slate-700 space-y-2 leading-relaxed">
+                <p>
+                  • คุณเลือกเข้าพัก <b className="text-slate-900">{Number(nights) || 1} คืน</b> → กำหนดเช็คเอาท์คือ{' '}
+                  <b className="text-rose-700">วันที่ {expectedOutDisp} เวลา 12:00 น.</b>
+                </p>
+                {isOneNight && (
+                  <p className="text-rose-700 font-semibold">
+                    ⚠️ หมายเหตุ: หากลูกค้าต้องการเข้าพักถึงพรุ่งนี้เที่ยงวัน (วันถัดไป) กรุณากดย้อนกลับเพื่อปรับเป็น <b>2 คืน</b> มิฉะนั้นหลัง 13:45 น. ระบบจะเริ่มคิดค่าปรับออกล่าช้า
+                  </p>
+                )}
+              </div>
+
+              <div className="flex gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setPendingMidnightWarning(null)}
+                  className="w-1/2 py-3 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 font-bold text-xs transition-all cursor-pointer"
+                >
+                  ← กลับไปปรับจำนวนคืน
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const isRes = pendingMidnightWarning.isReservationForToday;
+                    setPendingMidnightWarning(null);
+                    if (isRes) {
+                      handleCheckIn(activeTab, true);
+                    } else {
+                      setPendingSignatureCheckin({ mode: 'fresh', type: activeTab });
+                    }
+                  }}
+                  className="w-1/2 py-3 rounded-xl bg-indigo-700 hover:bg-indigo-800 text-white font-black text-xs shadow-md transition-all cursor-pointer"
+                >
+                  ✅ ยืนยัน ({Number(nights) || 1} คืน)
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* ================= โมดัลตรวจสอบยอด & ลงลายเซ็นลูกค้ายืนยันเข้าพักก่อนเช็คอิน ================= */}
       {pendingSignatureCheckin && (() => {
