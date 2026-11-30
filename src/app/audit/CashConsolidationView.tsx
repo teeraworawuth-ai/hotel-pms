@@ -79,31 +79,63 @@ export default function CashConsolidationView({ dateOffset }: { dateOffset: numb
           }
         });
 
-        const computeForLocAndDate = (loc: string, bd: string, depth = 0): LocBox => {
-          const locShifts = allShifts.filter((s: any) => {
+        const computeForLoc = (loc: string): LocBox => {
+          const matchLocShift = (s: any) => {
             const sLoc = s.shift_location || shiftMeta[s.id]?.shift_location || inferShiftLocation(s.staff_name, null);
-            const sBd = shiftMeta[s.id]?.business_date || getShiftBusinessDateStr(s.start_time);
-            return sLoc === loc && sBd === bd;
-          });
-          const shiftIds = new Set(locShifts.map((s: any) => s.id));
-          const locHandovers = allHandovers.filter(
-            (h) => (h.business_date === bd || shiftIds.has(h.shift_id)) && (h.shift_location === loc || shiftIds.has(h.shift_id))
+            return sLoc === loc;
+          };
+          const locShiftIds = new Set(allShifts.filter(matchLocShift).map((s: any) => s.id));
+          const matchLocHandover = (h: any) =>
+            h.shift_location ? h.shift_location === loc : locShiftIds.has(h.shift_id);
+
+          // สะสมยอดยกมาตั้งแต่วันที่เริ่มใช้งานจริง 2026-11-24 ถึงวันก่อนหน้า (ตรงกับ DailyReport.tsx 100%)
+          const locMgrBoxByDate = mgrBoxMap[loc] || {};
+          const todaySaved = locMgrBoxByDate[businessDateStr] || {};
+          const locPriorHandovers = allHandovers.filter(
+            (h) => matchLocHandover(h) && h.business_date >= "2026-11-24" && h.business_date < businessDateStr
           );
 
-          const netShifts = locHandovers.reduce((sum, h) => sum + Number(h.actual_amount || 0), 0);
-          const saved = mgrBoxMap[loc]?.[bd];
-
           let brought = 0;
-          if (saved?.broughtOverride != null) {
-            brought = Number(saved.broughtOverride);
-          } else if (depth < 7) {
-            // ยอดยกมาจากวันก่อนหน้า
-            const prev = computeForLocAndDate(loc, addDays(bd, -1), depth + 1);
-            brought = prev.carried;
+          if (todaySaved.broughtOverride != null) {
+            brought = Number(todaySaved.broughtOverride);
+          } else {
+            const priorDatesSet = new Set<string>();
+            locPriorHandovers.forEach((h) => priorDatesSet.add(h.business_date));
+            Object.keys(locMgrBoxByDate).forEach((d) => {
+              if (d >= "2026-11-24" && d < businessDateStr) priorDatesSet.add(d);
+            });
+            const sortedPriorDates = Array.from(priorDatesSet).sort();
+            let running = 0;
+            sortedPriorDates.forEach((d) => {
+              const boxD = locMgrBoxByDate[d];
+              if (boxD?.broughtOverride != null) {
+                running = Number(boxD.broughtOverride);
+              }
+              const dayNet = locPriorHandovers
+                .filter((h) => h.business_date === d)
+                .reduce((s, h) => s + Number(h.actual_amount || 0), 0);
+              const dayOut = Number(boxD?.outExpOverride ?? 0);
+              const dayBank = Number(boxD?.bankDeposit ?? 0);
+              running = running + dayNet - dayOut - dayBank;
+            });
+            brought = running;
           }
 
-          const outExp = Number(saved?.outExpOverride ?? 0);
-          const bankDeposit = Number(saved?.bankDeposit ?? 0);
+          const dayShiftIds = new Set(
+            allShifts
+              .filter((s: any) => {
+                const sBd = shiftMeta[s.id]?.business_date || getShiftBusinessDateStr(s.start_time);
+                return matchLocShift(s) && sBd === businessDateStr;
+              })
+              .map((s: any) => s.id)
+          );
+          const todayHandovers = allHandovers.filter(
+            (h) => (h.business_date === businessDateStr || dayShiftIds.has(h.shift_id)) && matchLocHandover(h)
+          );
+          const netShifts = todayHandovers.reduce((sum, h) => sum + Number(h.actual_amount || 0), 0);
+
+          const outExp = Number(todaySaved.outExpOverride ?? 0);
+          const bankDeposit = Number(todaySaved.bankDeposit ?? 0);
           const carried = brought + netShifts - outExp - bankDeposit;
 
           return {
@@ -113,11 +145,11 @@ export default function CashConsolidationView({ dateOffset }: { dateOffset: numb
             outExp,
             bankDeposit,
             carried,
-            note: saved?.note || "",
+            note: todaySaved.note || "",
           };
         };
 
-        const result = LOCATIONS.map((loc) => computeForLocAndDate(loc, businessDateStr, 0));
+        const result = LOCATIONS.map((loc) => computeForLoc(loc));
         if (!cancelled) {
           setBoxes(result);
           const first = result.find((b) => b.location === editLoc) || result[0];

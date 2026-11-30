@@ -57,6 +57,7 @@ type BookingRow = {
   check_in_time: string;
   check_out_time: string;
   actual_check_in_time?: string | null;
+  actual_check_out_time?: string | null;
   actual_price?: number | null;
   created_at?: string;
 };
@@ -74,6 +75,7 @@ type RoomRow = {
   room_no: string;
   room_type?: string | null;
   location?: string | null;
+  tuya_device_id?: string | null;
   price_night: number;
   price_temp: number;
 };
@@ -365,6 +367,7 @@ export default function DailyReport({
         dailyPricingRes,
         ratePlanRoomTypesRes,
         ratePlanCalRes,
+        allEnergyLogs,
       ] = await Promise.all([
         supabase
           .from("shifts")
@@ -384,7 +387,7 @@ export default function DailyReport({
         fetchAllRows<BookingRow>((from, to) =>
           supabase
             .from("bookings")
-            .select("id, room_id, guest_name, guest_phone, staff_name, status, check_in_time, check_out_time, actual_check_in_time, actual_price, created_at")
+            .select("id, room_id, guest_name, guest_phone, staff_name, status, check_in_time, check_out_time, actual_check_in_time, actual_check_out_time, actual_price, created_at")
             .or(`check_out_time.gte.${windowStart.toISOString()},status.in.(reserved,checked_in)`)
             .order("created_at", { ascending: true })
             .range(from, to)
@@ -407,7 +410,7 @@ export default function DailyReport({
         ),
         supabase
           .from("rooms")
-          .select("id, room_no, room_type, location, price_night, price_temp"),
+          .select("id, room_no, room_type, location, tuya_device_id, price_night, price_temp"),
         supabase
           .from("extra_charge_settings")
           .select("name"),
@@ -435,6 +438,15 @@ export default function DailyReport({
           .from("rate_plan_calendar")
           .select("rate_plan_id, room_type, price")
           .eq("target_date", reportDateStr),
+        fetchAllRows<{ room_id: string; wattage: number; recorded_at: string }>((from, to) =>
+          supabase
+            .from("energy_logs")
+            .select("room_id, wattage, recorded_at")
+            .gte("recorded_at", windowStart.toISOString())
+            .lt("recorded_at", queryEndBound.toISOString())
+            .order("recorded_at", { ascending: true })
+            .range(from, to)
+        ),
       ]);
 
       const todaySmartPricesMap: Record<string, number> = {};
@@ -469,6 +481,17 @@ export default function DailyReport({
       const bookingMap: Record<string, BookingRow> = {};
       allBookings.forEach((b) => {
         bookingMap[b.id] = b;
+      });
+
+      const energyLogsByRoom: Record<string, { wattage: number; recorded_at: string; ts: number }[]> = {};
+      (allEnergyLogs || []).forEach((el) => {
+        if (!el.room_id || !el.recorded_at) return;
+        if (!energyLogsByRoom[el.room_id]) energyLogsByRoom[el.room_id] = [];
+        energyLogsByRoom[el.room_id].push({
+          wattage: Number(el.wattage || 0),
+          recorded_at: el.recorded_at,
+          ts: new Date(el.recorded_at).getTime(),
+        });
       });
 
       const roomMap: Record<string, RoomRow> = {};
@@ -1954,10 +1977,26 @@ export default function DailyReport({
                 reservationCreditPositive: resNetRow > 0,
                 advanceCreditDisplay: advNetRow !== 0 ? (advNetRow > 0 ? `+${advNetRow.toLocaleString()}` : `-${Math.abs(advNetRow).toLocaleString()}`) : null,
                 advanceCreditPositive: advNetRow > 0,
-                powerWindowDisplay:
-                  b.status === "checked_out"
-                    ? `${fmtHmShort(b.actual_check_in_time || b.check_in_time)} - ${fmtHmShort(b.check_out_time)}`
-                    : `${fmtHmShort(b.actual_check_in_time || b.check_in_time)} - ปัจจุบัน`,
+                powerWindowDisplay: (() => {
+                  const actualInIso = b.actual_check_in_time || b.check_in_time;
+                  const actualOutIso = b.actual_check_out_time || b.check_out_time;
+                  const inMs = new Date(actualInIso).getTime();
+                  const outMs = b.status === "checked_out" && actualOutIso ? new Date(actualOutIso).getTime() : Date.now();
+                  const rLogs = (energyLogsByRoom[b.room_id] || []).filter(
+                    (l) => l.ts >= inMs - 10 * 60 * 1000 && l.ts <= outMs + 10 * 60 * 1000 && l.wattage > 15
+                  );
+                  if (rm?.tuya_device_id && rLogs.length > 0) {
+                    const firstPower = rLogs[0].recorded_at;
+                    const lastPower = rLogs[rLogs.length - 1].recorded_at;
+                    return b.status === "checked_out"
+                      ? `⚡ ${fmtHmShort(firstPower)} - ${fmtHmShort(lastPower)}`
+                      : `⚡ ${fmtHmShort(firstPower)} - ปัจจุบัน`;
+                  }
+                  const iconPrefix = rm?.tuya_device_id ? "🕒" : "🔌";
+                  return b.status === "checked_out"
+                    ? `${iconPrefix} ${fmtHmShort(actualInIso)} - ${fmtHmShort(actualOutIso)}`
+                    : `${iconPrefix} ${fmtHmShort(actualInIso)} - ปัจจุบัน`;
+                })(),
                 editMeta: {
                   bookingId: b.id,
                   roomId: b.room_id,
@@ -1995,6 +2034,73 @@ export default function DailyReport({
               }
             });
           });
+
+        // แทรกแถวผิดปกติ (⚠️ ไม่มีเช็คอิน) กรณีตรวจพบการใช้ไฟฟ้าจริงจากอุปกรณ์ (>15W ต่อเนื่อง >= 10 นาที) นอกช่วงเวลาการเข้าพัก
+        allRooms
+          .filter((rm) => rm.tuya_device_id && (locFilter === "ALL" || rm.location === locFilter))
+          .forEach((rm) => {
+            const logsInWin = (energyLogsByRoom[rm.id] || []).filter(
+              (l) => l.ts >= windowStart.getTime() && l.ts < queryEndBound.getTime() && l.wattage > 15
+            );
+            if (logsInWin.length === 0) return;
+
+            // จัดกลุ่มเป็นช่วงการใช้งานต่อเนื่อง (ห่างกันเกิน 30 นาทีถือเป็นรอบใหม่)
+            const sessions: { startTs: number; endTs: number; startIso: string; endIso: string }[] = [];
+            let cur: { startTs: number; endTs: number; startIso: string; endIso: string } | null = null;
+            logsInWin.forEach((l) => {
+              if (!cur || l.ts - cur.endTs > 30 * 60 * 1000) {
+                if (cur) sessions.push(cur);
+                cur = { startTs: l.ts, endTs: l.ts, startIso: l.recorded_at, endIso: l.recorded_at };
+              } else {
+                cur.endTs = l.ts;
+                cur.endIso = l.recorded_at;
+              }
+            });
+            if (cur) sessions.push(cur);
+
+            const roomBookings = allBookings.filter(
+              (b) => b.room_id === rm.id && b.status !== "cancelled" && b.status !== "reserved"
+            );
+
+            let anomSeq = 1;
+            sessions.forEach((sess) => {
+              if (sess.endTs - sess.startTs < 10 * 60 * 1000) return;
+              const isCoveredByBooking = roomBookings.some((b) => {
+                const bIn = new Date(b.actual_check_in_time || b.check_in_time).getTime() - 20 * 60 * 1000;
+                const bOut =
+                  b.status === "checked_out"
+                    ? new Date(b.actual_check_out_time || b.check_out_time).getTime() + 20 * 60 * 1000
+                    : Date.now() + 20 * 60 * 1000;
+                return sess.startTs <= bOut && sess.endTs >= bIn;
+              });
+              if (!isCoveredByBooking) {
+                const slot = getSlotForShiftOrTime(undefined, sess.startIso);
+                slotRows[slot].push({
+                  id: `live-anom-${rm.id}-${sess.startTs}`,
+                  kind: "anomaly",
+                  rowNo: `${rm.room_no}-${anomSeq++}`,
+                  checkInLabel: "⚠️ ไม่มีเช็คอิน",
+                  roomNo: rm.room_no,
+                  staffName: "",
+                  powerWindowDisplay: `⚡ ${fmtHmShort(sess.startIso)} - ${fmtHmShort(sess.endIso)}`,
+                });
+                slotTotals[slot].anomalies += 1;
+              }
+            });
+          });
+
+        // เรียงลำดับแถวในแต่ละกะตามเวลาเริ่มต้นจริง (ใช้เวลาเริ่มใช้ไฟจริง หรือเวลาเช็คอินจริง)
+        ([0, 1, 2] as const).forEach((sIdx) => {
+          const extractSortTime = (r: AuditLogRowItem): string => {
+            const p = String(r.powerWindowDisplay || "");
+            const m = p.match(/(\d{2}:\d{2})/);
+            if (m) return m[1];
+            const c = String(r.checkInLabel || "");
+            const mc = c.match(/(\d{2}:\d{2})/);
+            return mc ? mc[1] : "99:99";
+          };
+          slotRows[sIdx].sort((a, b) => extractSortTime(a).localeCompare(extractSortTime(b)));
+        });
 
         const liveShiftSections: ShiftSectionData[] = ([0, 1, 2] as const).map((idx) => {
           const sh = slottedShifts[idx];
