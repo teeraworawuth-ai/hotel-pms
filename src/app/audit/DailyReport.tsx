@@ -1738,14 +1738,14 @@ export default function DailyReport({
           { roomRate: 0, adjust: 0, extra: 0, minibar: 0, totalCharge: 0, cash: 0, transferCard: 0, reservationCredit: 0, advanceCredit: 0, checkins: 0, anomalies: 0, bookings: 0 },
         ];
 
-        // จัดรูปแบบระยะเวลาการใช้ไฟผิดปกติ เช่น (2 ชม.), (1.35 ชม.), (0.45 ชม.)
+        // จัดรูปแบบระยะเวลาการใช้ไฟผิดปกติ เช่น (2), (2.30), (0.45) — ไม่แสดงคำว่า ชม.
         const fmtAnomalyDuration = (durationMs: number): string => {
           const totalMins = Math.max(0, Math.round(durationMs / 60000));
           const hrs = Math.floor(totalMins / 60);
           const mins = totalMins % 60;
-          if (hrs === 0) return `0.${String(mins).padStart(2, "0")} ชม.`;
-          if (mins === 0) return `${hrs} ชม.`;
-          return `${hrs}.${String(mins).padStart(2, "0")} ชม.`;
+          if (hrs === 0) return `0.${String(mins).padStart(2, "0")}`;
+          if (mins === 0) return `${hrs}`;
+          return `${hrs}.${String(mins).padStart(2, "0")}`;
         };
 
         // ตรวจจับแถวผิดปกติ (⚠️ ไม่มีเช็คอิน) ก่อนสร้างแถวเช็คอินปกติ เพื่อให้ทราบรายการที่ต้องตัดความสัมพันธ์ไฟก่อนเช็คอิน/หลังเช็คเอาท์ (> 15 นาที)
