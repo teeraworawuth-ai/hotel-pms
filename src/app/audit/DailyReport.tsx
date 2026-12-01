@@ -2354,7 +2354,20 @@ export default function DailyReport({
           });
         });
 
-        // รันเลขลำดับแถว (#1, #2, ..., R1, R2, ..., และ 5-1, 5-2) ใหม่ตามลำดับเวลาที่เรียงถูกต้องแล้ว
+        // นับจำนวนแถวแดงต่อห้องในวันรายงานทั้งหมด เพื่อกำหนดรูปแบบเลขลำดับ:
+        // - มีเพียง 1 รอบในวันนั้น: แสดงเป็น "11-", "12-" (ไม่ต้องเติม 1 ข้างท้าย)
+        // - มีหลายรอบในวันนั้น: แสดงเป็น "1-1", "1-2", "3-1", ...
+        const totalAnomCountByRoom: Record<string, number> = {};
+        ([0, 1, 2] as const).forEach((sIdx) => {
+          slotRows[sIdx].forEach((row) => {
+            if (row.kind === "anomaly") {
+              const rKey = String(row.roomNo || "");
+              totalAnomCountByRoom[rKey] = (totalAnomCountByRoom[rKey] || 0) + 1;
+            }
+          });
+        });
+
+        // รันเลขลำดับแถว (#1, #2, ..., R1, R2, ..., และ 11- หรือ 5-1, 5-2) ใหม่ตามลำดับเวลาที่เรียงถูกต้องแล้ว
         let finalCheckinNo = 1;
         let finalBookingNo = 1;
         const finalAnomSeqByRoom: Record<string, number> = {};
@@ -2367,7 +2380,9 @@ export default function DailyReport({
             } else if (row.kind === "anomaly") {
               const rKey = String(row.roomNo || "");
               finalAnomSeqByRoom[rKey] = (finalAnomSeqByRoom[rKey] || 0) + 1;
-              row.rowNo = `${rKey}-${finalAnomSeqByRoom[rKey]}`;
+              row.rowNo = totalAnomCountByRoom[rKey] === 1
+                ? `${rKey}-`
+                : `${rKey}-${finalAnomSeqByRoom[rKey]}`;
             }
           });
         });
