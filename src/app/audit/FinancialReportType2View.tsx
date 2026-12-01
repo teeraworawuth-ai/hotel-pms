@@ -70,6 +70,8 @@ export type AuditLogRowItem = {
   advanceCreditPositive?: boolean;
   // Electricity usage / note
   powerWindowDisplay?: string | null;
+  // Chronological sort key (epoch ms) - strictly for ordering rows (06:45:00 -> 06:44:59, oldest date first)
+  sortTimestamp?: number;
   isDebtCollection?: boolean;
   editMeta?: RowEditMeta;
 };
