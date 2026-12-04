@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { supabase } from '@/lib/supabase';
+import { getActiveAccountForGroup, normalizeTuyaGroups } from '@/lib/tuyaAccounts';
 const { TuyaContext } = require('@tuya/tuya-connector-nodejs');
 
 const PERMISSION_ERROR_CODES = new Set([1106, 1010, 1011, 28841002, 28841001, 2406]);
@@ -9,6 +10,7 @@ type KeyEntry = {
   keyIndex: number;
   accessId: string;
   accessIdPrefix: string;
+  isPrimary: boolean;
   ctx: any;
 };
 
@@ -131,62 +133,47 @@ export async function GET(request: Request) {
     const keyEntries: KeyEntry[] = [];
     const tuyaSettingsVal = getSetting('tuya_api_keys');
 
-    if (tuyaSettingsVal?.keys && Array.isArray(tuyaSettingsVal.keys)) {
-      const seenIds = new Set<string>();
-      // เพิ่มคีย์หลักก่อนเสมอ
-      tuyaSettingsVal.keys.forEach((k: any, idx: number) => {
-        if (k?.accessId && k?.accessSecret) {
-          const accessId = String(k.accessId).trim();
-          const accessSecret = String(k.accessSecret).trim();
-          if (accessId && accessSecret && !seenIds.has(accessId)) {
-            seenIds.add(accessId);
-            keyEntries.push({
-              keyIndex: idx + 1,
-              accessId,
-              accessIdPrefix: accessId.slice(0, 6),
-              ctx: new TuyaContext({
-                baseUrl: 'https://openapi-sg.iotbing.com',
-                accessKey: accessId,
-                secretKey: accessSecret,
-              }),
-            });
-          }
+    const normalizedGroups = normalizeTuyaGroups(tuyaSettingsVal);
+    const seenIds = new Set<string>();
+
+    // 1) เพิ่ม "บัญชีหลักที่เลือกใช้งานอยู่" ของแต่ละวงก่อนเสมอ (isPrimary = true)
+    normalizedGroups.forEach((grp) => {
+      const activeAcc = getActiveAccountForGroup(grp);
+      if (activeAcc?.accessId && activeAcc?.accessSecret && !seenIds.has(activeAcc.accessId)) {
+        seenIds.add(activeAcc.accessId);
+        keyEntries.push({
+          keyIndex: grp.groupIndex,
+          accessId: activeAcc.accessId,
+          accessIdPrefix: activeAcc.accessId.slice(0, 6),
+          isPrimary: true,
+          ctx: new TuyaContext({
+            baseUrl: 'https://openapi-sg.iotbing.com',
+            accessKey: activeAcc.accessId,
+            secretKey: activeAcc.accessSecret,
+          }),
+        });
+      }
+    });
+
+    // 2) เพิ่ม "บัญชีสำรองทั้งหมดภายในวงเดียวกัน" ต่อท้าย (isPrimary = false — ใช้เฉพาะตอนคีย์หลักล้มเหลวหรือตกหล่น)
+    normalizedGroups.forEach((grp) => {
+      grp.accounts.forEach((acc) => {
+        if (acc.accessId && acc.accessSecret && !seenIds.has(acc.accessId)) {
+          seenIds.add(acc.accessId);
+          keyEntries.push({
+            keyIndex: grp.groupIndex,
+            accessId: acc.accessId,
+            accessIdPrefix: acc.accessId.slice(0, 6),
+            isPrimary: false,
+            ctx: new TuyaContext({
+              baseUrl: 'https://openapi-sg.iotbing.com',
+              accessKey: acc.accessId,
+              secretKey: acc.accessSecret,
+            }),
+          });
         }
       });
-      // เพิ่มคีย์สำรองรอสลับประจำแต่ละบัญชีต่อท้าย (ใช้สลับอัตโนมัติเมื่อคีย์หลักหมดอายุ)
-      tuyaSettingsVal.keys.forEach((k: any, idx: number) => {
-        if (k?.standbyAccessId && k?.standbyAccessSecret) {
-          const sId = String(k.standbyAccessId).trim();
-          const sSecret = String(k.standbyAccessSecret).trim();
-          if (sId && sSecret && !seenIds.has(sId)) {
-            seenIds.add(sId);
-            keyEntries.push({
-              keyIndex: idx + 1,
-              accessId: sId,
-              accessIdPrefix: sId.slice(0, 6),
-              ctx: new TuyaContext({
-                baseUrl: 'https://openapi-sg.iotbing.com',
-                accessKey: sId,
-                secretKey: sSecret,
-              }),
-            });
-          }
-        }
-      });
-    } else if (tuyaSettingsVal?.accessId && tuyaSettingsVal?.accessSecret) {
-      const accessId = String(tuyaSettingsVal.accessId).trim();
-      const accessSecret = String(tuyaSettingsVal.accessSecret).trim();
-      keyEntries.push({
-        keyIndex: 1,
-        accessId,
-        accessIdPrefix: accessId.slice(0, 6),
-        ctx: new TuyaContext({
-          baseUrl: 'https://openapi-sg.iotbing.com',
-          accessKey: accessId,
-          secretKey: accessSecret,
-        }),
-      });
-    }
+    });
 
     if (keyEntries.length === 0) {
       if (process.env.TUYA_ACCESS_ID && process.env.TUYA_ACCESS_SECRET) {
@@ -195,6 +182,7 @@ export async function GET(request: Request) {
           keyIndex: 1,
           accessId,
           accessIdPrefix: accessId.slice(0, 6),
+          isPrimary: true,
           ctx: new TuyaContext({
             baseUrl: 'https://openapi-sg.iotbing.com',
             accessKey: accessId,
@@ -353,22 +341,41 @@ export async function GET(request: Request) {
       }
     }
 
-    // ขั้นที่ 3: Auto-Discovery (ทำงานเฉพาะเมื่อมีห้องใหม่ / เปลี่ยนคีย์ / มี batch ล้มเหลว / กด force=1 แล้วมีอุปกรณ์ตกหล่น)
+    // ขั้นที่ 3: Auto-Discovery (ทำงานเฉพาะเมื่อมีห้องใหม่ / สลับบัญชี / มี batch ล้มเหลว)
+    // ค้นหาจากบัญชีหลัก (isPrimary) ก่อนเสมอ — จะเรียกบัญชีสำรอง (standby) เฉพาะกรณีมีอุปกรณ์ที่ยังจับคู่ไม่ได้หรือบัญชีหลักหมดอายุ
     if (needsDiscoveryIds.size > 0) {
       const discoveredByAccessId = new Map<string, Set<string>>();
-      for (const entry of keyEntries) {
-        const disc = await discoverAccountDevices(entry);
-        apiCallsMade += disc.apiCalls;
-        if (disc.ok) {
-          discoveredByAccessId.set(entry.accessId, new Set(disc.deviceIds));
-          Object.entries(disc.onlineById).forEach(([devId, isOn]) => {
-            if (deviceOnlineByTuyaId[devId] === undefined) {
-              deviceOnlineByTuyaId[devId] = isOn;
-            }
-          });
-        } else if (disc.error) {
-          failedKeyMap.set(entry.keyIndex, disc.error);
+      const primaryEntries = keyEntries.filter((e) => e.isPrimary);
+      const standbyEntries = keyEntries.filter((e) => !e.isPrimary);
+
+      const runDiscoveryList = async (list: KeyEntry[]) => {
+        for (const entry of list) {
+          const disc = await discoverAccountDevices(entry);
+          apiCallsMade += disc.apiCalls;
+          if (disc.ok) {
+            discoveredByAccessId.set(entry.accessId, new Set(disc.deviceIds));
+            Object.entries(disc.onlineById).forEach(([devId, isOn]) => {
+              if (deviceOnlineByTuyaId[devId] === undefined) {
+                deviceOnlineByTuyaId[devId] = isOn;
+              }
+            });
+          } else if (disc.error && entry.isPrimary) {
+            failedKeyMap.set(entry.keyIndex, disc.error);
+          }
         }
+      };
+
+      await runDiscoveryList(primaryEntries);
+
+      const hasUnmatchedAfterPrimary = Array.from(needsDiscoveryIds).some((devId) => {
+        for (const entry of primaryEntries) {
+          if (discoveredByAccessId.get(entry.accessId)?.has(devId)) return false;
+        }
+        return true;
+      });
+
+      if (hasUnmatchedAfterPrimary && standbyEntries.length > 0) {
+        await runDiscoveryList(standbyEntries);
       }
 
       // จับคู่อุปกรณ์ที่ค้างอยู่กับบัญชีเจ้าของที่แท้จริง

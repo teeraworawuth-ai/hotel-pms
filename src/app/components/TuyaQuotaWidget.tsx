@@ -4,10 +4,11 @@ import React, { useState, useEffect } from 'react';
 import { supabase } from '@/lib/supabase';
 import {
   TUYA_MAX_DEVICES_PER_ACCOUNT,
-  TuyaKeyAccount,
+  TuyaDeviceGroup,
   computeAccountLifecycle,
   formatThaiShortDate,
-  normalizeTuyaKeys,
+  getActiveAccountForGroup,
+  normalizeTuyaGroups,
 } from '@/lib/tuyaAccounts';
 
 type TuyaSyncStatus = {
@@ -53,7 +54,7 @@ const formatThaiDateTime = (iso?: string | null) => {
 export default function TuyaQuotaWidget({ refreshKey = 0 }: { refreshKey?: number }) {
   const [quota, setQuota] = useState<any>(null);
   const [syncStatus, setSyncStatus] = useState<TuyaSyncStatus | null>(null);
-  const [accounts, setAccounts] = useState<TuyaKeyAccount[]>([]);
+  const [groups, setGroups] = useState<TuyaDeviceGroup[]>([]);
   const [deviceKeyMap, setDeviceKeyMap] = useState<Record<string, string>>({});
   const [onlineMap, setOnlineMap] = useState<OnlineMap>({});
   const [locationsOrder, setLocationsOrder] = useState<string[]>([]);
@@ -98,7 +99,7 @@ export default function TuyaQuotaWidget({ refreshKey = 0 }: { refreshKey?: numbe
       setResetDay(lastResetDate.getDate());
     }
     if (statusRow) setSyncStatus(statusRow);
-    setAccounts(normalizeTuyaKeys(keysRow, quotaRow?.key_start_date));
+    setGroups(normalizeTuyaGroups(keysRow, quotaRow?.key_start_date));
     if (mapRow && typeof mapRow === 'object') setDeviceKeyMap(mapRow);
     if (onlineRow && typeof onlineRow === 'object') setOnlineMap(onlineRow);
     if (Array.isArray(locOrderRow)) setLocationsOrder(locOrderRow);
@@ -149,20 +150,18 @@ export default function TuyaQuotaWidget({ refreshKey = 0 }: { refreshKey?: numbe
   });
   const duplicateDeviceGroups = Object.entries(roomsByDevId).filter(([, list]) => list.length > 1);
 
-  // จัดกลุ่มห้องพักตามแต่ละบัญชี (รวมถึงคีย์สำรองประจำบัญชีกรณีสลับอัตโนมัติแล้ว)
-  const roomsBySlot: Record<number, MeteredRoom[]> = { 0: [], 1: [], 2: [] };
+  // จับคู่ห้องพักเข้ากับแต่ละวงอุปกรณ์ (เช็คจากทุกบัญชีในวงนั้น)
+  const roomsByGroupIdx: Record<number, MeteredRoom[]> = { 0: [], 1: [], 2: [] };
   const unmappedRooms: MeteredRoom[] = [];
 
   rooms.forEach((r) => {
     const devId = String(r.tuya_device_id || '').trim();
     const ownerAccessId = deviceKeyMap[devId];
-    const matchedIdx = ownerAccessId
-      ? accounts.findIndex(
-          (a) => (a.accessId && a.accessId === ownerAccessId) || (a.standbyAccessId && a.standbyAccessId === ownerAccessId)
-        )
+    const matchedGroupIdx = ownerAccessId
+      ? groups.findIndex((g) => g.accounts.some((a) => a.accessId && a.accessId === ownerAccessId))
       : -1;
-    if (matchedIdx >= 0) {
-      roomsBySlot[matchedIdx].push(r);
+    if (matchedGroupIdx >= 0) {
+      roomsByGroupIdx[matchedGroupIdx].push(r);
     } else {
       unmappedRooms.push(r);
     }
@@ -189,33 +188,40 @@ export default function TuyaQuotaWidget({ refreshKey = 0 }: { refreshKey?: numbe
     }));
   };
 
-  // สรุปรวมบัญชีที่ใกล้หมดอายุเพื่อแจ้งเตือนด้านบน
-  const expiringAlerts = accounts
-    .map((acc, idx) => {
-      if (!acc.accessId) return null;
+  // สแกนแจ้งเตือนทุกบัญชีในทุกวง (ทั้งตัวหลักและตัวสำรอง — ไม่พลาดวันกดขยาย 1->6 เดือน และวันครบ 7 เดือน)
+  const lifecycleAlerts: {
+    key: string;
+    groupIndex: number;
+    groupName: string;
+    accountLabel: string;
+    isActive: boolean;
+    life: ReturnType<typeof computeAccountLifecycle>;
+    locations: string[];
+  }[] = [];
+
+  groups.forEach((g, gIdx) => {
+    const activeAcc = getActiveAccountForGroup(g);
+    const grpRooms = roomsByGroupIdx[gIdx] || [];
+    const locs = Array.from(new Set(grpRooms.map((r) => r.location || 'ไม่ระบุสถานที่')));
+
+    g.accounts.forEach((acc) => {
+      if (!acc.accessId) return;
       const life = computeAccountLifecycle(acc.startDate, acc.extended6Months);
       if (life.severity === 'warning' || life.severity === 'critical') {
-        const accRooms = roomsBySlot[idx] || [];
-        const locs = Array.from(new Set(accRooms.map((r) => r.location || 'ไม่ระบุสถานที่')));
-        return {
-          slot: idx + 1,
-          label: acc.label || `${acc.accessId.slice(0, 6)}...`,
+        lifecycleAlerts.push({
+          key: `${g.groupIndex}_${acc.id}`,
+          groupIndex: g.groupIndex,
+          groupName: g.groupName,
+          accountLabel: acc.label || `${acc.accessId.slice(0, 8)}...`,
+          isActive: activeAcc?.id === acc.id,
           life,
-          roomCount: accRooms.length,
           locations: locs,
-        };
+        });
       }
-      return null;
-    })
-    .filter(Boolean) as {
-    slot: number;
-    label: string;
-    life: ReturnType<typeof computeAccountLifecycle>;
-    roomCount: number;
-    locations: string[];
-  }[];
+    });
+  });
 
-  if (loading && !quota && accounts.length === 0) {
+  if (loading && !quota && groups.length === 0) {
     return <div className="animate-pulse bg-slate-100 h-56 rounded-xl w-full mb-6"></div>;
   }
 
@@ -229,21 +235,22 @@ export default function TuyaQuotaWidget({ refreshKey = 0 }: { refreshKey?: numbe
   if (quotaPercent > 75) progressColor = 'bg-amber-400';
   if (quotaPercent > 90) progressColor = 'bg-rose-500';
 
-  const configuredActiveCount = accounts.filter((a) => a.accessId && a.role !== 'standby').length;
-  const configuredStandbyCount =
-    accounts.filter((a) => a.accessId && a.role === 'standby').length +
-    accounts.filter((a) => a.standbyAccessId).length;
-  const totalCapacity = Math.max(1, accounts.filter((a) => a.accessId).length) * TUYA_MAX_DEVICES_PER_ACCOUNT;
+  const activeGroupsCount = groups.filter((g) => Boolean(getActiveAccountForGroup(g)?.accessId)).length;
+  const totalStandbyCount = groups.reduce((sum, g) => {
+    const active = getActiveAccountForGroup(g);
+    return sum + g.accounts.filter((a) => a.accessId && a.accessSecret && a.id !== active?.id).length;
+  }, 0);
+  const totalCapacity = Math.max(1, activeGroupsCount) * TUYA_MAX_DEVICES_PER_ACCOUNT;
 
   return (
     <div className="bg-white border border-slate-200 rounded-2xl shadow-sm p-5 mb-6 font-sans space-y-5">
       <div className="flex flex-wrap justify-between items-center gap-3">
         <div>
           <h3 className="text-lg font-black text-slate-800 flex items-center gap-2">
-            📊 ศูนย์ควบคุมบัญชี Tuya Cloud, วันหมดอายุ และห้องพักที่เชื่อมต่อ
+            📊 ศูนย์ควบคุมวงอุปกรณ์ Tuya Cloud, รอบต่ออายุ 1+6 เดือน และบัญชีสำรอง
           </h3>
           <p className="text-xs text-slate-500 mt-0.5">
-            เชื่อมต่อแล้ว <b>{rooms.length} ห้อง</b> จากโควตาบัญชีที่ใส่อยู่ ({totalCapacity} เครื่อง) • บัญชีหลัก {configuredActiveCount} บัญชี • คีย์สำรองพร้อมสลับ {configuredStandbyCount} ชุด
+            เชื่อมต่อแล้ว <b>{rooms.length} ห้อง</b> จากโควตา {totalCapacity} เครื่อง ({activeGroupsCount} วงที่เปิดใช้งาน) • มีบัญชีสำรองในวงพร้อมสลับ <b>{totalStandbyCount} บัญชี</b>
           </p>
         </div>
         <button
@@ -280,24 +287,24 @@ export default function TuyaQuotaWidget({ refreshKey = 0 }: { refreshKey?: numbe
           </div>
           {syncStatus.failed_key_errors && syncStatus.failed_key_errors.length > 0 && (
             <div className="text-xs text-rose-800 mb-2 space-y-0.5">
-              {syncStatus.failed_key_errors.map((e) => (
-                <div key={e.keyIndex} className="font-mono">
-                  • บัญชีที่ {e.keyIndex} ({e.accessIdPrefix}): Code {e.code} — {e.msg}
+              {syncStatus.failed_key_errors.map((e, i) => (
+                <div key={`${e.keyIndex}_${i}`} className="font-mono">
+                  • วงที่ {e.keyIndex} ({e.accessIdPrefix}): Code {e.code} — {e.msg}
                 </div>
               ))}
             </div>
           )}
           <p className="text-xs text-rose-700 leading-relaxed">
-            กรุณาตรวจสอบสิทธิ์ IoT Core Trial บน <code className="bg-rose-100 px-1 rounded">iot.tuya.com</code> หรือสลับไปใช้คีย์สำรองด้านล่าง จากนั้นกด <strong>&quot;ทดสอบและซิงค์คีย์ทันที&quot;</strong>
+            กรุณาตรวจสอบสิทธิ์ IoT Core Trial บน <code className="bg-rose-100 px-1 rounded">iot.tuya.com</code> หรือกดเลือกสลับไปใช้บัญชีสำรองในวงเดียวกันด้านล่าง แล้วกด <strong>&quot;ทดสอบและซิงค์คีย์ทันที&quot;</strong>
           </p>
         </div>
       )}
 
       {syncStatus && syncStatus.ok && (syncStatus.auto_switched_from_keys?.length || 0) > 0 && (
         <div className="bg-amber-50 border border-amber-300 rounded-xl p-3.5 text-xs text-amber-900">
-          <div className="font-bold text-amber-800 mb-1">⚡ ระบบสลับไปใช้คีย์สำรองอัตโนมัติ (Auto-Failover)</div>
+          <div className="font-bold text-amber-800 mb-1">⚡ ระบบสลับไปใช้บัญชีสำรองภายในวงเดียวกันอัตโนมัติ</div>
           <p className="text-amber-800 leading-relaxed">
-            บัญชีที่ {syncStatus.auto_switched_from_keys?.join(', ')} ขัดข้อง ระบบจึงสลับไปดึงข้อมูลผ่านบัญชีที่ {syncStatus.active_key_indices?.join(', ')} แทนให้โดยอัตโนมัติ (ซิงค์สำเร็จ {syncStatus.processed_devices || 0} อุปกรณ์ เมื่อ {formatThaiDateTime(syncStatus.checked_at)})
+            คีย์หลักของวงที่ {syncStatus.auto_switched_from_keys?.join(', ')} ใช้งานไม่ได้ ระบบจึงสลับไปดึงข้อมูลผ่านบัญชีสำรองแทนให้โดยอัตโนมัติ (ซิงค์สำเร็จ {syncStatus.processed_devices || 0} อุปกรณ์ เมื่อ {formatThaiDateTime(syncStatus.checked_at)})
           </p>
         </div>
       )}
@@ -309,7 +316,7 @@ export default function TuyaQuotaWidget({ refreshKey = 0 }: { refreshKey?: numbe
             เชื่อมต่อ Tuya Cloud ปกติ • ซิงค์สำเร็จ {syncStatus.processed_devices || 0} อุปกรณ์
             {syncStatus.active_key_indices && syncStatus.active_key_indices.length > 0 && (
               <span className="text-emerald-700 font-normal">
-                (ใช้งานบัญชีที่ {syncStatus.active_key_indices.join(', ')})
+                (ใช้งานวงที่ {syncStatus.active_key_indices.join(', ')})
               </span>
             )}
           </span>
@@ -317,26 +324,21 @@ export default function TuyaQuotaWidget({ refreshKey = 0 }: { refreshKey?: numbe
         </div>
       )}
 
-      {/* Expiring Accounts Urgent Alerts */}
-      {expiringAlerts.length > 0 && (
+      {/* Urgent Lifecycle Alerts (ทั้งใกล้ครบ 1 เดือนเพื่อกดขยาย +6 เดือน และใกล้ครบ 7 เดือนเพื่อสลับบัญชีใหม่) */}
+      {lifecycleAlerts.length > 0 && (
         <div className="bg-amber-50 border-2 border-amber-300 rounded-xl p-3.5 text-xs text-amber-950 space-y-1.5">
-          <div className="font-black text-amber-900 flex items-center gap-1.5">
-            <span>⚠️ แจ้งเตือนบัญชี Tuya ใกล้ครบกำหนด (1+6 เดือน):</span>
-          </div>
-          {expiringAlerts.map((al) => (
-            <div key={al.slot} className="leading-relaxed">
-              • <strong>บัญชีที่ {al.slot} ({al.label})</strong>
-              {al.roomCount > 0 && (
-                <span>
-                  {' '}
-                  — ดูแล {al.roomCount} ห้อง ({al.locations.join(', ')})
-                </span>
-              )}
-              :{' '}
-              <span className={al.life.severity === 'critical' ? 'text-rose-700 font-black' : 'text-amber-800 font-bold'}>
+          <div className="font-black text-amber-900">⚠️ แจ้งเตือนกำหนดกดขยายเวลา (+6 เดือน) / สลับบัญชีใหม่:</div>
+          {lifecycleAlerts.map((al) => (
+            <div key={al.key} className="leading-relaxed">
+              • <strong>{al.groupName}</strong> → บัญชี <strong>&quot;{al.accountLabel}&quot;</strong>{' '}
+              <span className="text-[10px] px-1.5 py-0.5 rounded bg-white border border-amber-200 font-bold">
+                {al.isActive ? '🟢 กำลังใช้งาน' : '🛡️ บัญชีสำรอง'}
+              </span>
+              {al.locations.length > 0 && <span className="text-amber-800"> ({al.locations.join(', ')})</span>}:{' '}
+              <span className={al.life.severity === 'critical' ? 'text-rose-700 font-black' : 'text-amber-900 font-bold'}>
                 {al.life.needsExtend6Months
-                  ? `ใกล้ครบเดือนแรก (เหลือ ${al.life.daysLeft} วัน) — ให้กด Extend Trial 6 เดือนบน iot.tuya.com`
-                  : `ใกล้ครบ 7 เดือน (เหลือ ${al.life.daysLeft} วัน • หมดอายุ ${formatThaiShortDate(al.life.expiryDate)}) — เตรียมใส่คีย์สำรองเพื่อสลับใช้งาน`}
+                  ? `ใกล้ครบเดือนที่ 1 (เหลือ ${al.life.daysLeft} วัน • ครบ ${formatThaiShortDate(al.life.expiryDate)}) — เตรียมกดขยายเวลา +6 เดือน (Extend Trial) บน iot.tuya.com แล้วมากดปุ่ม "กดขยาย +6 ด. แล้ว"`
+                  : `ใกล้ครบ 7 เดือน (เหลือ ${al.life.daysLeft} วัน • ครบ ${formatThaiShortDate(al.life.expiryDate)}) — เตรียมสร้างบัญชีใหม่ในวงเดียวกันและกดเลือกสลับใช้งาน`}
               </span>
             </div>
           ))}
@@ -358,149 +360,196 @@ export default function TuyaQuotaWidget({ refreshKey = 0 }: { refreshKey?: numbe
         </div>
       )}
 
-      {/* Per-Account Detailed Status Cards (3 Slots) */}
+      {/* 3 Group Cards */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-        {accounts.map((acc, idx) => {
-          const slotNo = idx + 1;
-          const hasKey = Boolean(acc.accessId && acc.accessSecret);
-          const accRooms = hasKey ? roomsBySlot[idx] || [] : [];
-          const uniqueDeviceCount = new Set(accRooms.map((r) => r.tuya_device_id)).size;
-          const remainingRoomCap = Math.max(0, TUYA_MAX_DEVICES_PER_ACCOUNT - uniqueDeviceCount);
+        {groups.map((grp, gIdx) => {
+          const activeAcc = getActiveAccountForGroup(grp);
+          const hasActiveKey = Boolean(activeAcc && activeAcc.accessId && activeAcc.accessSecret);
+          const standbyAccounts = grp.accounts.filter(
+            (a) => a.id !== activeAcc?.id && a.accessId && a.accessSecret
+          );
+          const grpRooms = roomsByGroupIdx[gIdx] || [];
+          const uniqueDeviceCount = new Set(grpRooms.map((r) => r.tuya_device_id)).size;
+          const remainingCap = Math.max(0, TUYA_MAX_DEVICES_PER_ACCOUNT - uniqueDeviceCount);
           const capPercent = Math.min(100, (uniqueDeviceCount / TUYA_MAX_DEVICES_PER_ACCOUNT) * 100);
-          const groupedLocs = groupRoomsByLocation(accRooms);
-          const onlineCount = accRooms.filter((r) => isRoomOnline(r) === true).length;
-          const offlineCount = accRooms.filter((r) => isRoomOnline(r) === false).length;
+          const groupedLocs = groupRoomsByLocation(grpRooms);
+          const onlineCount = grpRooms.filter((r) => isRoomOnline(r) === true).length;
+          const offlineCount = grpRooms.filter((r) => isRoomOnline(r) === false).length;
 
-          const isStandbyRole = acc.role === 'standby' && accRooms.length === 0;
-          const life = computeAccountLifecycle(acc.startDate, acc.extended6Months);
-          const keyError = syncStatus?.failed_key_errors?.find((e) => e.keyIndex === slotNo);
-          const hasStandbySubKey = Boolean(acc.standbyAccessId && acc.standbyAccessSecret);
+          const activeLife = activeAcc
+            ? computeAccountLifecycle(activeAcc.startDate, activeAcc.extended6Months)
+            : null;
+          const keyError = syncStatus?.failed_key_errors?.find((e) => e.keyIndex === grp.groupIndex);
 
           let cardBorder = 'border-slate-200 bg-slate-50/70';
           if (keyError) cardBorder = 'border-rose-300 bg-rose-50/40';
-          else if (!hasKey) cardBorder = 'border-dashed border-slate-300 bg-slate-50/40';
-          else if (isStandbyRole) cardBorder = 'border-indigo-200 bg-indigo-50/30';
-          else if (life.severity === 'critical') cardBorder = 'border-rose-300 bg-rose-50/30';
-          else if (life.severity === 'warning') cardBorder = 'border-amber-300 bg-amber-50/30';
+          else if (!hasActiveKey) cardBorder = 'border-dashed border-slate-300 bg-slate-50/40';
+          else if (activeLife?.severity === 'critical') cardBorder = 'border-rose-300 bg-rose-50/30';
+          else if (activeLife?.severity === 'warning') cardBorder = 'border-amber-300 bg-amber-50/30';
 
           return (
-            <div key={slotNo} className={`rounded-2xl border p-4 flex flex-col justify-between gap-3 ${cardBorder}`}>
+            <div key={grp.groupIndex} className={`rounded-2xl border p-4 flex flex-col justify-between gap-3 ${cardBorder}`}>
               <div className="space-y-3">
-                {/* Card Header */}
+                {/* Group Header */}
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5 flex-wrap">
-                      <span className="font-black text-slate-800 text-sm">บัญชีที่ {slotNo}</span>
-                      {!hasKey ? (
+                      <span className="font-black text-slate-800 text-sm">{grp.groupName}</span>
+                      {!hasActiveKey ? (
                         <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-slate-200 text-slate-600">
-                          🛡️ ช่องสำรอง (ว่าง)
+                          🛡️ ยังว่าง (รองรับ 50 เครื่อง)
                         </span>
                       ) : keyError ? (
                         <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-rose-600 text-white">
                           ❌ ขัดข้อง (Code {keyError.code})
                         </span>
-                      ) : isStandbyRole ? (
-                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-600 text-white">
-                          🛡️ บัญชีสำรอง (Standby)
-                        </span>
                       ) : (
                         <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-600 text-white">
-                          🟢 ใช้งานอยู่
+                          🟢 กำลังใช้งาน ({grp.accounts.filter((a) => a.accessId).length} บัญชีในวง)
                         </span>
                       )}
                     </div>
-                    {acc.label && (
-                      <div className="text-xs font-semibold text-slate-700 truncate mt-0.5">{acc.label}</div>
+                    {hasActiveKey && activeAcc && (
+                      <div className="text-xs font-semibold text-slate-700 truncate mt-1">
+                        ใช้หลัก: {activeAcc.label || `ID ${activeAcc.accessId.slice(0, 8)}...`}
+                        <span className="text-[10px] font-mono text-slate-400 ml-1.5">({activeAcc.accessId.slice(0, 8)}...)</span>
+                      </div>
                     )}
-                    <div className="text-[11px] font-mono text-slate-400 truncate">
-                      {hasKey ? `ID: ${acc.accessId}` : 'ยังไม่ได้ใส่ Access ID / Secret'}
-                    </div>
                   </div>
                 </div>
 
-                {/* Per-Account Expiry / Lifecycle */}
-                {hasKey ? (
-                  <div className="bg-white rounded-xl border border-slate-200/80 p-3 space-y-1.5">
+                {/* Active Account Lifecycle + Standby Accounts in Same Group */}
+                {hasActiveKey && activeLife ? (
+                  <div className="bg-white rounded-xl border border-slate-200/80 p-3 space-y-2">
                     <div className="flex items-center justify-between gap-2 text-xs">
-                      <span className="font-bold text-slate-600">📅 อายุคีย์ (1+6 เดือน)</span>
+                      <span className="font-bold text-slate-600">📅 อายุบัญชีหลักปัจจุบัน</span>
                       <span
                         className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${
-                          life.severity === 'critical'
+                          activeLife.severity === 'critical'
                             ? 'bg-rose-100 text-rose-700'
-                            : life.severity === 'warning'
+                            : activeLife.severity === 'warning'
                             ? 'bg-amber-100 text-amber-800'
-                            : life.severity === 'ok'
+                            : activeLife.severity === 'ok'
                             ? 'bg-indigo-100 text-indigo-700'
                             : 'bg-slate-100 text-slate-500'
                         }`}
                       >
-                        {life.phaseLabel}
+                        {activeLife.phaseLabel}
                       </span>
                     </div>
 
-                    {life.hasStartDate ? (
+                    {activeLife.hasStartDate ? (
                       <>
                         <div className="flex justify-between items-baseline text-xs">
-                          <span className="text-slate-500">เริ่ม: {formatThaiShortDate(life.startDateStr)}</span>
+                          <span className="text-slate-500">เริ่ม: {formatThaiShortDate(activeLife.startDateStr)}</span>
                           <span
                             className={`font-black ${
-                              life.severity === 'critical'
+                              activeLife.severity === 'critical'
                                 ? 'text-rose-600'
-                                : life.severity === 'warning'
+                                : activeLife.severity === 'warning'
                                 ? 'text-amber-600'
                                 : 'text-indigo-700'
                             }`}
                           >
-                            เหลืออีก {life.daysLeft} วัน
+                            เหลืออีก {activeLife.daysLeft} วัน
                           </span>
                         </div>
                         <div className="w-full bg-slate-200 rounded-full h-2 overflow-hidden">
                           <div
                             className={`h-2 rounded-full transition-all ${
-                              life.severity === 'critical'
+                              activeLife.severity === 'critical'
                                 ? 'bg-rose-500'
-                                : life.severity === 'warning'
+                                : activeLife.severity === 'warning'
                                 ? 'bg-amber-500'
                                 : 'bg-indigo-500'
                             }`}
-                            style={{ width: `${life.progressPercent}%` }}
+                            style={{ width: `${activeLife.progressPercent}%` }}
                           />
                         </div>
                         <div className="flex justify-between text-[10px] text-slate-400">
-                          <span>ใช้มาแล้ว {life.daysUsed} วัน</span>
-                          <span>ครบกำหนด: {formatThaiShortDate(life.expiryDate)}</span>
+                          <span>ใช้มาแล้ว {activeLife.daysUsed} วัน</span>
+                          <span>ครบกำหนด: {formatThaiShortDate(activeLife.expiryDate)}</span>
                         </div>
                       </>
                     ) : (
                       <div className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
-                        ⏳ กรุณากรอก <strong>วันเริ่มสร้างคีย์</strong> ของบัญชีที่ {slotNo} ในฟอร์มด้านล่าง เพื่อให้ระบบนับวันหมดอายุและเตือนล่วงหน้าได้แม่นยำ
+                        ⏳ กรุณากรอก <strong>วันเริ่มสร้างคีย์</strong> ด้านล่าง เพื่อให้ระบบเตือนกดขยายเวลา +6 เดือนได้แม่นยำ
                       </div>
                     )}
 
-                    {hasStandbySubKey && (
-                      <div className="mt-1.5 pt-1.5 border-t border-slate-100 flex items-center justify-between text-[11px] text-indigo-700 font-semibold">
-                        <span>🛡️ มีคีย์สำรองรอสลับ:</span>
-                        <span className="font-mono text-[10px] bg-indigo-50 px-1.5 py-0.5 rounded">
-                          {acc.standbyLabel || `${acc.standbyAccessId?.slice(0, 8)}...`}
+                    {/* Standby Pool in Same Group */}
+                    <div className="pt-2 border-t border-slate-100 space-y-1">
+                      <div className="text-[11px] font-bold text-indigo-800 flex items-center justify-between">
+                        <span>🛡️ บัญชีสำรองในวงเดียวกัน</span>
+                        <span className="text-[10px] font-semibold text-indigo-600">
+                          {standbyAccounts.length > 0 ? `${standbyAccounts.length} บัญชีพร้อมสลับ` : 'ยังไม่ได้เพิ่ม'}
                         </span>
                       </div>
-                    )}
+                      {standbyAccounts.length > 0 ? (
+                        <div className="space-y-1">
+                          {standbyAccounts.map((st) => {
+                            const stLife = computeAccountLifecycle(st.startDate, st.extended6Months);
+                            return (
+                              <div
+                                key={st.id}
+                                className="bg-indigo-50/70 border border-indigo-100 rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px]"
+                              >
+                                <div className="min-w-0">
+                                  <div className="font-bold text-indigo-900 truncate">
+                                    {st.label || `ID ${st.accessId.slice(0, 8)}...`}
+                                  </div>
+                                  <div className="text-[10px] text-indigo-600 font-mono truncate">
+                                    {st.accessId.slice(0, 10)}...
+                                  </div>
+                                </div>
+                                <div className="text-right shrink-0">
+                                  {stLife.hasStartDate ? (
+                                    <>
+                                      <div
+                                        className={`font-black text-[11px] ${
+                                          stLife.severity === 'critical'
+                                            ? 'text-rose-600'
+                                            : stLife.severity === 'warning'
+                                            ? 'text-amber-700'
+                                            : 'text-indigo-700'
+                                        }`}
+                                      >
+                                        เหลือ {stLife.daysLeft} วัน
+                                      </div>
+                                      <div className="text-[9px] text-slate-500">
+                                        {stLife.isExtended ? 'ขยาย +6 ด. แล้ว' : 'เดือนที่ 1'}
+                                      </div>
+                                    </>
+                                  ) : (
+                                    <span className="text-[10px] text-slate-400">ยังไม่ระบุวันเริ่ม</span>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <p className="text-[10px] text-slate-400">
+                          เมื่อใกล้ครบ 7 เดือน กด &quot;➕ เพิ่มบัญชีใหม่ในวงนี้&quot; ด้านล่างเพื่อเตรียมสลับ
+                        </p>
+                      )}
+                    </div>
                   </div>
                 ) : (
                   <div className="bg-white rounded-xl border border-dashed border-slate-200 p-3 text-xs text-slate-500 leading-relaxed">
-                    สามารถใส่คีย์ Tuya ในช่องนี้เพื่อใช้เป็น <strong>บัญชีสำรอง (Standby)</strong> สลับอัตโนมัติ หรือใช้รองรับการขยายตัววัดไฟเพิ่มอีก <strong>50 เครื่อง</strong> (รวมสูงสุด 150 เครื่อง)
+                    วงนี้ยังไม่ได้เพิ่มบัญชี Tuya — กด <strong>&quot;➕ เพิ่มบัญชีใหม่ในวงนี้&quot;</strong> ด้านล่างเพื่อรองรับอุปกรณ์เพิ่มได้อีก 50 เครื่อง
                   </div>
                 )}
 
                 {/* Device Capacity & Mapped Rooms by Location */}
-                {hasKey && (
+                {hasActiveKey && (
                   <div className="bg-white rounded-xl border border-slate-200/80 p-3 space-y-2">
                     <div className="flex items-center justify-between text-xs">
-                      <span className="font-bold text-slate-700">🔌 อุปกรณ์ที่ดูแลอยู่</span>
+                      <span className="font-bold text-slate-700">🔌 สถานที่และห้องที่ใช้งานอยู่</span>
                       <span className="font-black text-slate-800">
-                        {accRooms.length} ห้อง{' '}
+                        {grpRooms.length} ห้อง{' '}
                         <span className="text-[10px] font-semibold text-slate-400">
-                          ({uniqueDeviceCount}/{TUYA_MAX_DEVICES_PER_ACCOUNT} เครื่อง)
+                          ({uniqueDeviceCount}/{TUYA_MAX_DEVICES_PER_ACCOUNT})
                         </span>
                       </span>
                     </div>
@@ -515,8 +564,8 @@ export default function TuyaQuotaWidget({ refreshKey = 0 }: { refreshKey?: numbe
                     </div>
 
                     <div className="flex items-center justify-between text-[10px] text-slate-500">
-                      <span>ขยายเพิ่มได้อีก <strong className="text-emerald-700">{remainingRoomCap} เครื่อง</strong></span>
-                      {accRooms.length > 0 && (
+                      <span>รับอุปกรณ์เพิ่มได้อีก <strong className="text-emerald-700">{remainingCap} เครื่อง</strong></span>
+                      {grpRooms.length > 0 && (
                         <span>
                           <span className="text-emerald-600 font-bold">🟢 {onlineCount}</span>
                           {offlineCount > 0 && (
@@ -528,21 +577,21 @@ export default function TuyaQuotaWidget({ refreshKey = 0 }: { refreshKey?: numbe
 
                     {groupedLocs.length > 0 ? (
                       <div className="pt-2 border-t border-slate-100 space-y-2 max-h-44 overflow-y-auto pr-1">
-                        {groupedLocs.map((grp) => (
-                          <div key={grp.location} className="space-y-1">
+                        {groupedLocs.map((locGrp) => (
+                          <div key={locGrp.location} className="space-y-1">
                             <div className="text-[11px] font-bold text-slate-700 flex items-center justify-between">
-                              <span>📍 {grp.location}</span>
-                              <span className="text-[10px] text-slate-400 font-semibold">{grp.rooms.length} ห้อง</span>
+                              <span>📍 {locGrp.location}</span>
+                              <span className="text-[10px] text-slate-400 font-semibold">{locGrp.rooms.length} ห้อง</span>
                             </div>
                             <div className="flex flex-wrap gap-1">
-                              {grp.rooms.map((rm) => {
+                              {locGrp.rooms.map((rm) => {
                                 const on = isRoomOnline(rm);
                                 const isDup =
                                   rm.tuya_device_id && (roomsByDevId[rm.tuya_device_id]?.length || 0) > 1;
                                 return (
                                   <span
                                     key={rm.id}
-                                    title={`${grp.location} ห้อง ${rm.room_no} (${rm.tuya_device_id}) • ${
+                                    title={`${locGrp.location} ห้อง ${rm.room_no} (${rm.tuya_device_id}) • ${
                                       on === true ? 'ออนไลน์' : on === false ? 'ออฟไลน์' : 'รอซิงค์'
                                     }${isDup ? ' • Device ID ซ้ำ!' : ''}`}
                                     className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold border ${
@@ -572,7 +621,7 @@ export default function TuyaQuotaWidget({ refreshKey = 0 }: { refreshKey?: numbe
                       </div>
                     ) : (
                       <div className="pt-1.5 border-t border-slate-100 text-[11px] text-slate-400">
-                        ยังไม่มีห้องพักในระบบผูกกับบัญชีนี้ (พร้อมใช้เป็นบัญชีสำรองหรือรองรับห้องใหม่)
+                        ยังไม่มีห้องพักผูกกับวงนี้ (กด &quot;🔄 ทดสอบและซิงค์คีย์ทันที&quot; เพื่อจับคู่อัตโนมัติ)
                       </div>
                     )}
                   </div>
@@ -586,9 +635,9 @@ export default function TuyaQuotaWidget({ refreshKey = 0 }: { refreshKey?: numbe
       {/* Unmapped rooms notice if any */}
       {unmappedRooms.length > 0 && (
         <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-xs text-amber-900">
-          <strong>ℹ️ ห้องที่มี Tuya Device ID แต่ยังรอการจับคู่บัญชี ({unmappedRooms.length} ห้อง):</strong>{' '}
+          <strong>ℹ️ ห้องที่มี Tuya Device ID แต่ยังรอการจับคู่วง ({unmappedRooms.length} ห้อง):</strong>{' '}
           {unmappedRooms.map((r) => `${r.location || ''} ห้อง ${r.room_no}`).join(', ')} — กดปุ่ม{' '}
-          <strong>&quot;🔄 ทดสอบและซิงค์คีย์ทันที&quot;</strong> ด้านล่างเพื่อให้ระบบจับคู่บัญชีเจ้าของอัตโนมัติ
+          <strong>&quot;🔄 ทดสอบและซิงค์คีย์ทันที&quot;</strong> ด้านล่างเพื่อให้ระบบจับคู่ให้อัตโนมัติ
         </div>
       )}
 
@@ -598,7 +647,7 @@ export default function TuyaQuotaWidget({ refreshKey = 0 }: { refreshKey?: numbe
           <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
             <div className="flex items-center gap-2">
               <span className="text-base">⚡</span>
-              <h4 className="font-bold text-slate-700 text-sm">โควตาการเรียก API รายเดือน (รวมทุกบัญชี)</h4>
+              <h4 className="font-bold text-slate-700 text-sm">โควตาการเรียก API รายเดือน (รวมทุกวง)</h4>
             </div>
 
             {isEditingReset ? (

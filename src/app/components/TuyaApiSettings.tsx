@@ -4,15 +4,18 @@ import React, { useState, useEffect } from 'react';
 import { supabase } from '@/lib/supabase';
 import TuyaQuotaWidget from './TuyaQuotaWidget';
 import {
-  TuyaKeyAccount,
+  TuyaAccountItem,
+  TuyaDeviceGroup,
+  buildTuyaSettingsPayload,
   computeAccountLifecycle,
+  createAccountId,
   formatThaiShortDate,
-  normalizeTuyaKeys,
+  getActiveAccountForGroup,
+  normalizeTuyaGroups,
 } from '@/lib/tuyaAccounts';
 
 export default function TuyaApiSettings() {
-  const [keys, setKeys] = useState<TuyaKeyAccount[]>(normalizeTuyaKeys(null));
-  const [expandedStandby, setExpandedStandby] = useState<Record<number, boolean>>({});
+  const [groups, setGroups] = useState<TuyaDeviceGroup[]>(normalizeTuyaGroups(null));
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -33,50 +36,35 @@ export default function TuyaApiSettings() {
 
     const keysVal = data?.find((r) => r.key === 'tuya_api_keys')?.value;
     const quotaVal = data?.find((r) => r.key === 'tuya_api_quota')?.value;
-    const normalized = normalizeTuyaKeys(keysVal, quotaVal?.key_start_date);
-    setKeys(normalized);
-
-    const initExpand: Record<number, boolean> = {};
-    normalized.forEach((k, i) => {
-      if (k.standbyAccessId || k.standbyAccessSecret) initExpand[i] = true;
-    });
-    setExpandedStandby(initExpand);
+    setGroups(normalizeTuyaGroups(keysVal, quotaVal?.key_start_date));
     setLoading(false);
   };
 
-  const handleFieldChange = <K extends keyof TuyaKeyAccount>(
-    index: number,
-    field: K,
-    value: TuyaKeyAccount[K]
-  ) => {
-    setKeys((prev) => {
-      const next = [...prev];
-      next[index] = { ...next[index], [field]: value };
-      return next;
-    });
-  };
-
-  const persistKeys = async (nextKeys: TuyaKeyAccount[]) => {
-    const payload = {
-      keys: nextKeys.map((k) => ({
-        accessId: k.accessId.trim(),
-        accessSecret: k.accessSecret.trim(),
-        label: (k.label || '').trim(),
-        role: k.role || 'active',
-        startDate: k.startDate || '',
-        ...(typeof k.extended6Months === 'boolean' ? { extended6Months: k.extended6Months } : {}),
-        standbyAccessId: (k.standbyAccessId || '').trim(),
-        standbyAccessSecret: (k.standbyAccessSecret || '').trim(),
-        standbyLabel: (k.standbyLabel || '').trim(),
-        standbyStartDate: k.standbyStartDate || '',
-      })),
-    };
-
+  const persistGroups = async (nextGroups: TuyaDeviceGroup[]) => {
+    const payload = buildTuyaSettingsPayload(nextGroups);
     const { error } = await supabase
       .from('system_settings')
       .upsert({ key: 'tuya_api_keys', value: payload }, { onConflict: 'key' });
-
     return error;
+  };
+
+  const clearDeviceMapForAccessIds = async (accessIdsToClear: string[]) => {
+    const clearSet = new Set(accessIdsToClear.filter(Boolean));
+    if (clearSet.size === 0) return;
+    const { data: mapRow } = await supabase
+      .from('system_settings')
+      .select('value')
+      .eq('key', 'tuya_device_key_map')
+      .maybeSingle();
+    if (mapRow?.value && typeof mapRow.value === 'object') {
+      const cleaned: Record<string, string> = {};
+      Object.entries(mapRow.value).forEach(([devId, ownerId]) => {
+        if (!clearSet.has(String(ownerId))) cleaned[devId] = String(ownerId);
+      });
+      await supabase
+        .from('system_settings')
+        .upsert({ key: 'tuya_device_key_map', value: cleaned }, { onConflict: 'key' });
+    }
   };
 
   const runTestSync = async () => {
@@ -89,14 +77,14 @@ export default function TuyaApiSettings() {
       if (res.ok && data?.success) {
         const activeList =
           Array.isArray(data.active_key_indices) && data.active_key_indices.length > 0
-            ? ` (ใช้บัญชีที่ ${data.active_key_indices.join(', ')})`
+            ? ` (วงที่ ${data.active_key_indices.join(', ')})`
             : '';
         const switched =
           Array.isArray(data.auto_switched_from_keys) && data.auto_switched_from_keys.length > 0;
         setSyncResult({
           type: switched ? 'warning' : 'success',
           text: switched
-            ? `⚡ ซิงค์สำเร็จ ${data.processed_devices || 0} อุปกรณ์${activeList} — แต่บัญชีที่ ${data.auto_switched_from_keys.join(', ')} ใช้งานไม่ได้ ระบบสลับไปใช้คีย์สำรองให้อัตโนมัติแล้ว`
+            ? `⚡ ซิงค์สำเร็จ ${data.processed_devices || 0} อุปกรณ์${activeList} — คีย์หลักของวงที่ ${data.auto_switched_from_keys.join(', ')} ขัดข้อง ระบบสลับไปใช้บัญชีสำรองในวงเดียวกันให้อัตโนมัติแล้ว`
             : `✅ เชื่อมต่อ Tuya Cloud สำเร็จ! ซิงค์ได้ ${data.processed_devices || 0} อุปกรณ์${activeList}`,
         });
       } else {
@@ -104,7 +92,7 @@ export default function TuyaApiSettings() {
         const errMsg = data?.error_msg || data?.error || 'ไม่สามารถเชื่อมต่อ Tuya API ได้';
         setSyncResult({
           type: 'error',
-          text: `❌ ทดสอบเชื่อมต่อไม่สำเร็จ (${errCode}: ${errMsg}) — กรุณาตรวจสอบสิทธิ์ IoT Core Trial บน iot.tuya.com หรือเปลี่ยนคีย์ใหม่`,
+          text: `❌ ทดสอบเชื่อมต่อไม่สำเร็จ (${errCode}: ${errMsg}) — กรุณาตรวจสอบสิทธิ์ IoT Core Trial บน iot.tuya.com หรือเลือกสลับไปใช้บัญชีสำรองในวงเดียวกัน`,
         });
       }
     } catch (e: any) {
@@ -117,102 +105,161 @@ export default function TuyaApiSettings() {
     }
   };
 
-  const handleSave = async () => {
+  const handleGroupNameChange = (gIdx: number, name: string) => {
+    setGroups((prev) => {
+      const next = [...prev];
+      next[gIdx] = { ...next[gIdx], groupName: name };
+      return next;
+    });
+  };
+
+  const handleAccountFieldChange = <K extends keyof TuyaAccountItem>(
+    gIdx: number,
+    accId: string,
+    field: K,
+    value: TuyaAccountItem[K]
+  ) => {
+    setGroups((prev) => {
+      const next = [...prev];
+      const g = next[gIdx];
+      next[gIdx] = {
+        ...g,
+        accounts: g.accounts.map((a) => (a.id === accId ? { ...a, [field]: value } : a)),
+      };
+      return next;
+    });
+  };
+
+  const handleAddAccountToGroup = (gIdx: number) => {
+    const todayYmd = new Date().toISOString().slice(0, 10);
+    setGroups((prev) => {
+      const next = [...prev];
+      const g = next[gIdx];
+      const newAcc: TuyaAccountItem = {
+        id: createAccountId(g.groupIndex),
+        label: g.accounts.length === 0 ? `บัญชีหลัก ${g.groupName}` : `บัญชีสำรองชุดที่ ${g.accounts.length}`,
+        accessId: '',
+        accessSecret: '',
+        startDate: todayYmd,
+        extended6Months: false,
+      };
+      next[gIdx] = {
+        ...g,
+        activeAccountId: g.accounts.length === 0 ? newAcc.id : g.activeAccountId,
+        accounts: [...g.accounts, newAcc],
+      };
+      return next;
+    });
+  };
+
+  const handleDeleteAccount = async (gIdx: number, accId: string) => {
+    const g = groups[gIdx];
+    const target = g.accounts.find((a) => a.id === accId);
+    if (!target) return;
+    if (
+      !confirm(
+        `ต้องการลบบัญชี "${target.label || target.accessId || 'บัญชีนี้'}" ออกจาก ${g.groupName} ใช่หรือไม่?`
+      )
+    ) {
+      return;
+    }
+
+    const remaining = g.accounts.filter((a) => a.id !== accId);
+    const nextActiveId =
+      g.activeAccountId === accId ? remaining[0]?.id || '' : g.activeAccountId;
+
+    const nextGroups = [...groups];
+    nextGroups[gIdx] = { ...g, accounts: remaining, activeAccountId: nextActiveId };
+    setGroups(nextGroups);
+
+    setSaving(true);
+    if (target.accessId) {
+      await clearDeviceMapForAccessIds([target.accessId]);
+    }
+    const err = await persistGroups(nextGroups);
+    setSaving(false);
+    if (err) {
+      setMessage({ text: 'ลบไม่สำเร็จ: ' + err.message, type: 'error' });
+    } else {
+      setRefreshKey((k) => k + 1);
+      setMessage({ text: `🗑️ ลบบัญชีออกจาก ${g.groupName} เรียบร้อยแล้ว`, type: 'success' });
+    }
+  };
+
+  const handleSwitchActiveAccount = async (gIdx: number, targetAccId: string) => {
+    const g = groups[gIdx];
+    const target = g.accounts.find((a) => a.id === targetAccId);
+    if (!target || !target.accessId.trim() || !target.accessSecret.trim()) {
+      alert('กรุณากรอก Access ID และ Access Secret ของบัญชีนี้ให้ครบก่อนสลับใช้งาน');
+      return;
+    }
+    if (g.activeAccountId === targetAccId) return;
+
+    if (
+      !confirm(
+        `ต้องการสลับให้ "${g.groupName}" เปลี่ยนไปใช้บัญชี "${target.label || target.accessId.slice(0, 8)}" เป็นบัญชีหลักทันทีใช่หรือไม่?\n(บัญชีเดิมจะยังคงถูกเก็บไว้ในวงนี้ สามารถสลับกลับมาได้ตลอด)`
+      )
+    ) {
+      return;
+    }
+
+    const oldIdsInGroup = g.accounts.map((a) => a.accessId.trim()).filter(Boolean);
+    const nextGroups = [...groups];
+    nextGroups[gIdx] = { ...g, activeAccountId: targetAccId };
+    setGroups(nextGroups);
+
     setSaving(true);
     setMessage({ text: '', type: '' });
 
-    const error = await persistKeys(keys);
+    // ล้าง mapping เดิมของวงนี้ เพื่อให้ Auto-Discovery ผูกอุปกรณ์ในวงนี้เข้ากับบัญชีที่เพิ่งเลือกทันที
+    await clearDeviceMapForAccessIds(oldIdsInGroup);
+    const err = await persistGroups(nextGroups);
     setSaving(false);
-    if (error) {
-      setMessage({ text: 'บันทึกไม่สำเร็จ: ' + error.message, type: 'error' });
+
+    if (err) {
+      setMessage({ text: 'สลับบัญชีไม่สำเร็จ: ' + err.message, type: 'error' });
     } else {
       setMessage({
-        text: 'บันทึกข้อมูลบัญชี Tuya สำเร็จ กำลังทดสอบการเชื่อมต่อและจับคู่อุปกรณ์ทันที...',
+        text: `🔄 สลับ ${g.groupName} ไปใช้บัญชี "${target.label || target.accessId.slice(0, 8)}" เรียบร้อย กำลังซิงค์อุปกรณ์ทันที...`,
         type: 'success',
       });
       await runTestSync();
     }
   };
 
-  const handleConfirmExtended6Months = async (index: number) => {
-    const nextKeys = [...keys];
-    nextKeys[index] = {
-      ...nextKeys[index],
-      extended6Months: true,
+  const handleConfirmExtended6Months = async (gIdx: number, accId: string) => {
+    const nextGroups = [...groups];
+    const g = nextGroups[gIdx];
+    const target = g.accounts.find((a) => a.id === accId);
+    nextGroups[gIdx] = {
+      ...g,
+      accounts: g.accounts.map((a) => (a.id === accId ? { ...a, extended6Months: true } : a)),
     };
-    setKeys(nextKeys);
+    setGroups(nextGroups);
+
     setSaving(true);
-    const error = await persistKeys(nextKeys);
+    const err = await persistGroups(nextGroups);
     setSaving(false);
-    if (!error) {
+    if (!err) {
       setRefreshKey((k) => k + 1);
       setMessage({
-        text: `✅ อัปเดตสถานะบัญชีที่ ${index + 1} เป็น "ขยายเวลา 6 เดือนแล้ว (1+6 เดือน)" เรียบร้อย`,
+        text: `✅ ยืนยันการขยายเวลา +6 เดือน ให้บัญชี "${target?.label || target?.accessId.slice(0, 8) || ''}" ใน ${g.groupName} เรียบร้อยแล้ว`,
         type: 'success',
       });
     }
   };
 
-  const handlePromoteStandbyKey = async (index: number) => {
-    const acc = keys[index];
-    if (!acc.standbyAccessId?.trim() || !acc.standbyAccessSecret?.trim()) {
-      alert('กรุณากรอก Access ID และ Access Secret ของคีย์สำรองก่อนสลับใช้งาน');
-      return;
-    }
-    if (
-      !confirm(
-        `ต้องการสลับนำคีย์สำรอง (${acc.standbyAccessId.trim().slice(0, 8)}...) ขึ้นมาใช้งานแทนคีย์หลักของบัญชีที่ ${index + 1} ทันทีใช่หรือไม่?`
-      )
-    ) {
-      return;
-    }
-
-    const oldAccessId = acc.accessId.trim();
-    const todayYmd = new Date().toISOString().slice(0, 10);
-    const nextKeys = [...keys];
-    nextKeys[index] = {
-      ...acc,
-      accessId: acc.standbyAccessId.trim(),
-      accessSecret: acc.standbyAccessSecret.trim(),
-      label: acc.standbyLabel?.trim() || acc.label || '',
-      role: 'active',
-      startDate: acc.standbyStartDate || todayYmd,
-      extended6Months: false,
-      standbyAccessId: '',
-      standbyAccessSecret: '',
-      standbyLabel: '',
-      standbyStartDate: '',
-    };
-
-    setKeys(nextKeys);
+  const handleSaveAll = async () => {
     setSaving(true);
     setMessage({ text: '', type: '' });
 
-    // ล้าง mapping เดิมของคีย์เก่าเพื่อให้ระบบ Auto-Discovery จับคู่กับคีย์ใหม่ทันที
-    if (oldAccessId) {
-      const { data: mapRow } = await supabase
-        .from('system_settings')
-        .select('value')
-        .eq('key', 'tuya_device_key_map')
-        .maybeSingle();
-      if (mapRow?.value && typeof mapRow.value === 'object') {
-        const cleanedMap: Record<string, string> = {};
-        Object.entries(mapRow.value).forEach(([devId, ownerId]) => {
-          if (ownerId !== oldAccessId) cleanedMap[devId] = String(ownerId);
-        });
-        await supabase
-          .from('system_settings')
-          .upsert({ key: 'tuya_device_key_map', value: cleanedMap }, { onConflict: 'key' });
-      }
-    }
-
-    const error = await persistKeys(nextKeys);
+    const error = await persistGroups(groups);
     setSaving(false);
     if (error) {
-      setMessage({ text: 'สลับคีย์ไม่สำเร็จ: ' + error.message, type: 'error' });
+      setMessage({ text: 'บันทึกไม่สำเร็จ: ' + error.message, type: 'error' });
     } else {
       setMessage({
-        text: `🔄 สลับนำคีย์สำรองขึ้นใช้งานแทนบัญชีที่ ${index + 1} เรียบร้อย กำลังซิงค์อุปกรณ์ทั้งหมดทันที...`,
+        text: 'บันทึกการตั้งค่าทุกวงเรียบร้อย กำลังทดสอบการเชื่อมต่อและซิงค์อุปกรณ์ทันที...',
         type: 'success',
       });
       await runTestSync();
@@ -222,13 +269,14 @@ export default function TuyaApiSettings() {
   return (
     <>
       <TuyaQuotaWidget refreshKey={refreshKey} />
+
       <div className="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
         <div className="p-6 border-b border-slate-100 bg-slate-50">
           <h2 className="text-xl font-bold text-slate-800">
-            ตั้งค่าบัญชี Tuya API (รองรับสูงสุด 150 อุปกรณ์ • แยกวันหมดอายุ 1+6 เดือน &amp; คีย์สำรองรอสลับ)
+            จัดการบัญชี Tuya แยกตามวงอุปกรณ์ / สถานที่ (เลือกสลับบัญชีภายในวงเดียวกันได้ทันที)
           </h2>
           <p className="text-sm text-slate-500 mt-1">
-            ตั้งค่าชื่อบัญชี, บทบาท (ใช้งานหลัก / สำรอง), วันเริ่มโปรเจกต์แยกแต่ละบัญชี และเตรียมคีย์สำรองรอสลับ 1 คลิกเมื่อใกล้ครบกำหนด 7 เดือน
+            รองรับสูงสุด 3 วง (วงละ 50 เครื่อง รวม 150 เครื่อง) — ภายในวงเดียวกันสามารถเก็บไว้ได้หลายบัญชี (เช่น บัญชีเดิมที่เหลือเวลา + บัญชีใหม่ที่ผูกแอป Smart Life เดียวกันไว้แล้ว) เพื่อเลือกสลับใช้งานได้ทันทีโดยไม่ลบของเดิม และระบบจะแจ้งเตือนวันกดขยายเวลาจาก 1 เดือนเป็น +6 เดือนให้ครบทุกบัญชี
           </p>
         </div>
 
@@ -237,238 +285,221 @@ export default function TuyaApiSettings() {
             <div className="text-center py-4 text-slate-500">กำลังโหลดข้อมูล...</div>
           ) : (
             <>
-              {keys.map((key, index) => {
-                const slotNo = index + 1;
-                const life = computeAccountLifecycle(key.startDate, key.extended6Months);
-                const isStandby = key.role === 'standby';
-                const showStandbyBox = Boolean(expandedStandby[index]);
-
+              {groups.map((grp, gIdx) => {
+                const activeAcc = getActiveAccountForGroup(grp);
                 return (
                   <div
-                    key={index}
-                    className={`p-5 rounded-2xl border space-y-4 ${
-                      isStandby ? 'bg-indigo-50/30 border-indigo-200' : 'bg-slate-50 border-slate-200'
-                    }`}
+                    key={grp.groupIndex}
+                    className="rounded-2xl border-2 border-slate-200 bg-slate-50/70 overflow-hidden"
                   >
-                    {/* Header Row */}
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <h3 className="font-black text-slate-800 text-base">
-                          บัญชีที่ {slotNo} (รองรับ 50 อุปกรณ์)
-                        </h3>
-                        <select
-                          value={key.role || 'active'}
-                          onChange={(e) =>
-                            handleFieldChange(index, 'role', e.target.value as 'active' | 'standby')
-                          }
-                          className={`text-xs font-bold px-2.5 py-1 rounded-lg border outline-none ${
-                            isStandby
-                              ? 'bg-indigo-100 text-indigo-800 border-indigo-300'
-                              : 'bg-emerald-100 text-emerald-800 border-emerald-300'
-                          }`}
-                        >
-                          <option value="active">🟢 บัญชีใช้งานหลัก</option>
-                          <option value="standby">🛡️ บัญชีสำรอง (Standby)</option>
-                        </select>
-                      </div>
-
-                      {key.accessId && life.hasStartDate && (
-                        <span
-                          className={`text-xs font-bold px-2.5 py-1 rounded-full ${
-                            life.severity === 'critical'
-                              ? 'bg-rose-100 text-rose-700'
-                              : life.severity === 'warning'
-                              ? 'bg-amber-100 text-amber-800'
-                              : 'bg-indigo-100 text-indigo-700'
-                          }`}
-                        >
-                          {life.phaseLabel} • เหลือ {life.daysLeft} วัน (ครบ {formatThaiShortDate(life.expiryDate)})
+                    {/* Group Header Bar */}
+                    <div className="px-5 py-3.5 bg-slate-100/90 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex items-center gap-2.5 flex-1 min-w-[220px]">
+                        <span className="bg-slate-800 text-white text-xs font-black px-2.5 py-1 rounded-lg shrink-0">
+                          วงที่ {grp.groupIndex}
                         </span>
-                      )}
-                    </div>
-
-                    {/* Label + Start Date + 6-Month Extension Status */}
-                    <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                      <div>
-                        <label className="block text-xs font-bold text-slate-600 mb-1">
-                          ชื่อเรียก / อีเมลบัญชี (เพื่อจดจำง่าย)
-                        </label>
                         <input
                           type="text"
-                          value={key.label || ''}
-                          onChange={(e) => handleFieldChange(index, 'label', e.target.value)}
-                          className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-blue-500 outline-none"
-                          placeholder={
-                            slotNo === 1
-                              ? 'เช่น บัญชีหลัก ซามีญ่า (อีเมล...)'
-                              : slotNo === 2
-                              ? 'เช่น บัญชี ซอย 1 (อีเมล...)'
-                              : 'เช่น บัญชีสำรอง / ขยายสาขา'
-                          }
+                          value={grp.groupName}
+                          onChange={(e) => handleGroupNameChange(gIdx, e.target.value)}
+                          className="bg-white border border-slate-300 rounded-lg px-3 py-1.5 text-sm font-bold text-slate-800 w-full max-w-sm focus:ring-2 focus:ring-blue-500 outline-none"
+                          placeholder={`ตั้งชื่อวง/สถานที่ เช่น วงที่ ${grp.groupIndex} (ซามีญ่า)`}
                         />
                       </div>
 
-                      <div>
-                        <label className="block text-xs font-bold text-slate-600 mb-1">
-                          วันเริ่มสร้างโปรเจกต์ Tuya (ใช้นับ 1+6 เดือน)
-                        </label>
-                        <input
-                          type="date"
-                          value={key.startDate || ''}
-                          onChange={(e) => handleFieldChange(index, 'startDate', e.target.value)}
-                          className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-blue-500 outline-none"
-                        />
-                      </div>
-
-                      <div>
-                        <label className="block text-xs font-bold text-slate-600 mb-1">
-                          สถานะรอบอายุ (1+6 เดือน)
-                        </label>
-                        <div className="flex items-center gap-2">
-                          <select
-                            value={
-                              key.extended6Months === true
-                                ? 'extended'
-                                : key.extended6Months === false
-                                ? 'trial'
-                                : life.daysUsed > 30
-                                ? 'extended'
-                                : 'trial'
-                            }
-                            onChange={(e) =>
-                              handleFieldChange(index, 'extended6Months', e.target.value === 'extended')
-                            }
-                            className="w-full bg-white border border-slate-300 rounded-lg px-2.5 py-2 text-xs font-semibold text-slate-700 focus:ring-2 focus:ring-blue-500 outline-none"
-                          >
-                            <option value="trial">⏳ เดือนที่ 1 (ทดลองฟรี 30 วัน)</option>
-                            <option value="extended">✅ ขยายเวลา 6 เดือนแล้ว (รวม 7 เดือน)</option>
-                          </select>
-                          {key.accessId && key.extended6Months === false && (
-                            <button
-                              type="button"
-                              onClick={() => handleConfirmExtended6Months(index)}
-                              className="shrink-0 bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold px-2.5 py-2 rounded-lg"
-                              title="กดเมื่อทำการ Extend Trial 6 เดือนบน iot.tuya.com เรียบร้อยแล้ว"
-                            >
-                              ต่อ 6 ด. แล้ว
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Access ID & Access Secret */}
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                      <div>
-                        <label className="block text-xs font-bold text-slate-600 mb-1">Access ID / Client ID</label>
-                        <input
-                          type="text"
-                          value={key.accessId}
-                          onChange={(e) => handleFieldChange(index, 'accessId', e.target.value)}
-                          className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 focus:ring-2 focus:ring-blue-500 outline-none font-mono text-sm"
-                          placeholder="ex. ufwyd4cdwh7u4psn43pr"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs font-bold text-slate-600 mb-1">Access Secret</label>
-                        <input
-                          type="text"
-                          value={key.accessSecret}
-                          onChange={(e) => handleFieldChange(index, 'accessSecret', e.target.value)}
-                          className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 focus:ring-2 focus:ring-blue-500 outline-none font-mono text-sm"
-                          placeholder="ex. 6ee85f3f3f254227a1f1b624e443b064"
-                        />
-                      </div>
-                    </div>
-
-                    {/* Per-Account Standby Key (for 1-click rotation when nearing 7 months) */}
-                    {key.accessId && (
-                      <div className="pt-2 border-t border-slate-200/80">
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-semibold text-slate-500">
+                          รองรับ 50 เครื่อง • มี {grp.accounts.length} บัญชีในวงนี้
+                        </span>
                         <button
                           type="button"
-                          onClick={() =>
-                            setExpandedStandby((prev) => ({ ...prev, [index]: !prev[index] }))
-                          }
-                          className="text-xs font-bold text-indigo-700 hover:text-indigo-900 flex items-center gap-1.5"
+                          onClick={() => handleAddAccountToGroup(gIdx)}
+                          className="bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold px-3 py-1.5 rounded-lg transition-colors"
                         >
-                          <span>{showStandbyBox ? '▾' : '▸'}</span>
-                          <span>
-                            🛡️ คีย์สำรองรอสลับประจำบัญชีที่ {slotNo}
-                            {key.standbyAccessId ? ` (ใส่รอไว้แล้ว: ${key.standbyAccessId.slice(0, 8)}...)` : ' (คลิกเพื่อใส่คีย์ใหม่รอไว้ก่อนครบ 7 เดือน)'}
-                          </span>
+                          ➕ เพิ่มบัญชีใหม่ในวงนี้
                         </button>
+                      </div>
+                    </div>
 
-                        {showStandbyBox && (
-                          <div className="mt-3 bg-white border border-indigo-200 rounded-xl p-4 space-y-3">
-                            <p className="text-[11px] text-slate-500 leading-relaxed">
-                              💡 <strong>แนะนำ:</strong> เมื่อบัญชีที่ {slotNo} เหลืออายุประมาณ 3–7 วันก่อนครบ 7 เดือน ให้สร้างโปรเจกต์ใหม่บน Tuya (ผูกแอป Smart Life เดิม) แล้วนำคีย์ใหม่มาวางรอไว้ในช่องนี้ — ระบบจะสลับให้อัตโนมัติหากคีย์หลักหมดอายุ หรือคุณสามารถกดปุ่มสลับใช้งานได้เองทันที
-                            </p>
-                            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                              <div>
-                                <label className="block text-[11px] font-bold text-indigo-800 mb-1">
-                                  Standby Access ID
-                                </label>
-                                <input
-                                  type="text"
-                                  value={key.standbyAccessId || ''}
-                                  onChange={(e) => handleFieldChange(index, 'standbyAccessId', e.target.value)}
-                                  className="w-full border border-indigo-200 rounded-lg px-3 py-1.5 font-mono text-xs focus:ring-2 focus:ring-indigo-400 outline-none"
-                                  placeholder="วาง Access ID คีย์สำรองรอสลับ"
-                                />
+                    {/* Accounts List Inside This Group */}
+                    <div className="p-4 space-y-4">
+                      {grp.accounts.length === 0 ? (
+                        <div className="bg-white border border-dashed border-slate-300 rounded-xl p-5 text-center space-y-2">
+                          <p className="text-xs text-slate-500">
+                            ยังไม่มีบัญชีใน <strong>{grp.groupName}</strong> — กดปุ่มด้านบนเพื่อเพิ่มบัญชี Tuya สำหรับวงนี้
+                          </p>
+                        </div>
+                      ) : (
+                        grp.accounts.map((acc, aIdx) => {
+                          const isActive = activeAcc?.id === acc.id;
+                          const life = computeAccountLifecycle(acc.startDate, acc.extended6Months);
+
+                          return (
+                            <div
+                              key={acc.id}
+                              className={`rounded-xl border-2 p-4 space-y-3 transition-all ${
+                                isActive
+                                  ? 'bg-white border-emerald-400 shadow-xs'
+                                  : 'bg-white/80 border-slate-200 hover:border-indigo-300'
+                              }`}
+                            >
+                              {/* Top Action Row: Select Active Account within Same Group */}
+                              <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-100">
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  {isActive ? (
+                                    <span className="inline-flex items-center gap-1.5 bg-emerald-600 text-white text-xs font-black px-3 py-1 rounded-full">
+                                      <span className="w-2 h-2 rounded-full bg-white animate-pulse" />
+                                      กำลังใช้งานเป็นบัญชีหลักของวงนี้
+                                    </span>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      disabled={saving || testing}
+                                      onClick={() => handleSwitchActiveAccount(gIdx, acc.id)}
+                                      className="inline-flex items-center gap-1.5 bg-indigo-50 hover:bg-indigo-600 text-indigo-700 hover:text-white border border-indigo-300 text-xs font-bold px-3 py-1 rounded-full transition-colors disabled:opacity-50"
+                                    >
+                                      🔄 เลือกสลับมาใช้บัญชีนี้แทน
+                                    </button>
+                                  )}
+
+                                  {!isActive && (
+                                    <span className="text-[11px] font-bold text-slate-500 bg-slate-100 px-2 py-0.5 rounded-full">
+                                      🛡️ บัญชีสำรองชุดที่ {aIdx + 1} (วงเดียวกัน)
+                                    </span>
+                                  )}
+                                </div>
+
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  {acc.accessId && life.hasStartDate && (
+                                    <span
+                                      className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full ${
+                                        life.severity === 'critical'
+                                          ? 'bg-rose-100 text-rose-700'
+                                          : life.severity === 'warning'
+                                          ? 'bg-amber-100 text-amber-800'
+                                          : 'bg-indigo-50 text-indigo-700'
+                                      }`}
+                                    >
+                                      {life.phaseLabel} • เหลือ {life.daysLeft} วัน (ครบ{' '}
+                                      {formatThaiShortDate(life.expiryDate)})
+                                    </span>
+                                  )}
+
+                                  <button
+                                    type="button"
+                                    disabled={saving || testing}
+                                    onClick={() => handleDeleteAccount(gIdx, acc.id)}
+                                    className="text-xs font-semibold text-rose-500 hover:text-rose-700 hover:bg-rose-50 px-2 py-1 rounded-lg transition-colors"
+                                    title="ลบบัญชีนี้ออกจากวง"
+                                  >
+                                    🗑️ ลบ
+                                  </button>
+                                </div>
                               </div>
-                              <div>
-                                <label className="block text-[11px] font-bold text-indigo-800 mb-1">
-                                  Standby Access Secret
-                                </label>
-                                <input
-                                  type="text"
-                                  value={key.standbyAccessSecret || ''}
-                                  onChange={(e) => handleFieldChange(index, 'standbyAccessSecret', e.target.value)}
-                                  className="w-full border border-indigo-200 rounded-lg px-3 py-1.5 font-mono text-xs focus:ring-2 focus:ring-indigo-400 outline-none"
-                                  placeholder="วาง Access Secret คีย์สำรองรอสลับ"
-                                />
+
+                              {/* Account Metadata Row */}
+                              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                                <div>
+                                  <label className="block text-xs font-bold text-slate-600 mb-1">
+                                    ชื่อเรียก / อีเมลบัญชี
+                                  </label>
+                                  <input
+                                    type="text"
+                                    value={acc.label}
+                                    onChange={(e) =>
+                                      handleAccountFieldChange(gIdx, acc.id, 'label', e.target.value)
+                                    }
+                                    className="w-full bg-slate-50 focus:bg-white border border-slate-300 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-blue-500 outline-none"
+                                    placeholder="เช่น อีเมลหลัก / บัญชีรอบ 2"
+                                  />
+                                </div>
+
+                                <div>
+                                  <label className="block text-xs font-bold text-slate-600 mb-1">
+                                    วันเริ่มสร้างโปรเจกต์ Tuya
+                                  </label>
+                                  <input
+                                    type="date"
+                                    value={acc.startDate}
+                                    onChange={(e) =>
+                                      handleAccountFieldChange(gIdx, acc.id, 'startDate', e.target.value)
+                                    }
+                                    className="w-full bg-slate-50 focus:bg-white border border-slate-300 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-blue-500 outline-none"
+                                  />
+                                </div>
+
+                                <div>
+                                  <label className="block text-xs font-bold text-slate-600 mb-1">
+                                    สถานะการขยายเวลา (1 → +6 เดือน)
+                                  </label>
+                                  <div className="flex items-center gap-1.5">
+                                    <select
+                                      value={life.isExtended ? 'extended' : 'trial'}
+                                      onChange={(e) =>
+                                        handleAccountFieldChange(
+                                          gIdx,
+                                          acc.id,
+                                          'extended6Months',
+                                          e.target.value === 'extended'
+                                        )
+                                      }
+                                      className="w-full bg-slate-50 focus:bg-white border border-slate-300 rounded-lg px-2.5 py-2 text-xs font-semibold text-slate-700 focus:ring-2 focus:ring-blue-500 outline-none"
+                                    >
+                                      <option value="trial">⏳ เดือนที่ 1 (รอกดขยาย +6 เดือน)</option>
+                                      <option value="extended">✅ ขยายเวลา +6 เดือนแล้ว (รวม 7 เดือน)</option>
+                                    </select>
+
+                                    {!life.isExtended && acc.accessId && (
+                                      <button
+                                        type="button"
+                                        disabled={saving}
+                                        onClick={() => handleConfirmExtended6Months(gIdx, acc.id)}
+                                        className="shrink-0 bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold px-2.5 py-2 rounded-lg transition-colors"
+                                        title="กดปุ่มนี้เมื่อคุณเข้า iot.tuya.com ไปกด Extend Trial +6 เดือนเรียบร้อยแล้ว"
+                                      >
+                                        กดขยาย +6 ด. แล้ว
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
                               </div>
-                              <div>
-                                <label className="block text-[11px] font-bold text-slate-600 mb-1">
-                                  ชื่อ/อีเมลคีย์สำรอง (ไม่บังคับ)
-                                </label>
-                                <input
-                                  type="text"
-                                  value={key.standbyLabel || ''}
-                                  onChange={(e) => handleFieldChange(index, 'standbyLabel', e.target.value)}
-                                  className="w-full border border-slate-200 rounded-lg px-3 py-1.5 text-xs outline-none"
-                                  placeholder="เช่น อีเมลใหม่รอบถัดไป"
-                                />
-                              </div>
-                              <div>
-                                <label className="block text-[11px] font-bold text-slate-600 mb-1">
-                                  วันเริ่มโปรเจกต์ของคีย์สำรอง
-                                </label>
-                                <input
-                                  type="date"
-                                  value={key.standbyStartDate || ''}
-                                  onChange={(e) => handleFieldChange(index, 'standbyStartDate', e.target.value)}
-                                  className="w-full border border-slate-200 rounded-lg px-3 py-1.5 text-xs outline-none"
-                                />
+
+                              {/* Access ID & Secret Row */}
+                              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                                <div>
+                                  <label className="block text-xs font-bold text-slate-600 mb-1">
+                                    Access ID / Client ID
+                                  </label>
+                                  <input
+                                    type="text"
+                                    value={acc.accessId}
+                                    onChange={(e) =>
+                                      handleAccountFieldChange(gIdx, acc.id, 'accessId', e.target.value)
+                                    }
+                                    className="w-full bg-slate-50 focus:bg-white border border-slate-300 rounded-lg px-3 py-2 focus:ring-2 focus:ring-blue-500 outline-none font-mono text-sm"
+                                    placeholder="ex. ufwyd4cdwh7u4psn43pr"
+                                  />
+                                </div>
+                                <div>
+                                  <label className="block text-xs font-bold text-slate-600 mb-1">
+                                    Access Secret
+                                  </label>
+                                  <input
+                                    type="text"
+                                    value={acc.accessSecret}
+                                    onChange={(e) =>
+                                      handleAccountFieldChange(gIdx, acc.id, 'accessSecret', e.target.value)
+                                    }
+                                    className="w-full bg-slate-50 focus:bg-white border border-slate-300 rounded-lg px-3 py-2 focus:ring-2 focus:ring-blue-500 outline-none font-mono text-sm"
+                                    placeholder="ex. 6ee85f3f3f254227a1f1b624e443b064"
+                                  />
+                                </div>
                               </div>
                             </div>
-
-                            {key.standbyAccessId && key.standbyAccessSecret && (
-                              <div className="pt-1 flex justify-end">
-                                <button
-                                  type="button"
-                                  onClick={() => handlePromoteStandbyKey(index)}
-                                  disabled={saving || testing}
-                                  className="bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold px-4 py-2 rounded-lg transition-colors disabled:opacity-50"
-                                >
-                                  🔄 เปิดใช้งานคีย์สำรองชุดนี้แทนบัญชีที่ {slotNo} ทันที
-                                </button>
-                              </div>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    )}
+                          );
+                        })
+                      )}
+                    </div>
                   </div>
                 );
               })}
@@ -501,11 +532,11 @@ export default function TuyaApiSettings() {
 
               <div className="flex flex-wrap gap-3">
                 <button
-                  onClick={handleSave}
+                  onClick={handleSaveAll}
                   disabled={saving || testing}
                   className="w-full sm:w-auto bg-blue-600 text-white font-bold py-2.5 px-6 rounded-lg hover:bg-blue-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex justify-center items-center gap-2"
                 >
-                  {saving ? 'กำลังบันทึก...' : '💾 บันทึกและทดสอบซิงค์ทันที'}
+                  {saving ? 'กำลังบันทึก...' : '💾 บันทึกการตั้งค่าทั้งหมดและทดสอบซิงค์ทันที'}
                 </button>
                 <button
                   type="button"
