@@ -3,71 +3,179 @@ import { supabase } from '@/lib/supabase';
 const { TuyaContext } = require('@tuya/tuya-connector-nodejs');
 
 const PERMISSION_ERROR_CODES = new Set([1106, 1010, 1011, 28841002, 28841001, 2406]);
+const CHUNK_SIZE = 20;
+
+type KeyEntry = {
+  keyIndex: number;
+  accessId: string;
+  accessIdPrefix: string;
+  ctx: any;
+};
+
+type KeyErrorInfo = {
+  keyIndex: number;
+  accessIdPrefix: string;
+  code: any;
+  msg: string;
+};
+
+/**
+ * ดึงรายการ device_id ทั้งหมดที่อยู่ใต้บัญชี Tuya นี้ผ่าน /v2.0/cloud/thing/device
+ * พร้อมเช็คสิทธิ์จริงของบัญชี (แยกแยะระหว่าง "คีย์หมดอายุจริง" กับ "ส่ง device_id ข้ามบัญชี")
+ */
+async function discoverAccountDevices(entry: KeyEntry): Promise<{
+  ok: boolean;
+  deviceIds: string[];
+  onlineById: Record<string, boolean>;
+  apiCalls: number;
+  error?: KeyErrorInfo;
+}> {
+  const deviceIds: string[] = [];
+  const onlineById: Record<string, boolean> = {};
+  let apiCalls = 0;
+  let lastId = '';
+
+  for (let page = 0; page < 15; page++) {
+    apiCalls++;
+    const queryPath = lastId
+      ? `/v2.0/cloud/thing/device?page_size=20&last_id=${encodeURIComponent(lastId)}`
+      : '/v2.0/cloud/thing/device?page_size=20';
+
+    try {
+      const resp = await entry.ctx.request({ method: 'GET', path: queryPath });
+      if (!resp?.success) {
+        return {
+          ok: false,
+          deviceIds,
+          onlineById,
+          apiCalls,
+          error: {
+            keyIndex: entry.keyIndex,
+            accessIdPrefix: entry.accessIdPrefix,
+            code: resp?.code ?? 'API_ERROR',
+            msg: resp?.msg || 'Tuya API returned success=false',
+          },
+        };
+      }
+
+      const list = Array.isArray(resp.result)
+        ? resp.result
+        : Array.isArray(resp.result?.list)
+        ? resp.result.list
+        : [];
+
+      for (const dev of list) {
+        if (dev?.id) {
+          deviceIds.push(dev.id);
+          if (typeof dev.isOnline === 'boolean') {
+            onlineById[dev.id] = dev.isOnline;
+          } else if (typeof dev.online === 'boolean') {
+            onlineById[dev.id] = dev.online;
+          }
+        }
+      }
+
+      if (list.length < 20) break;
+      lastId = list[list.length - 1]?.id || '';
+      if (!lastId) break;
+    } catch (err: any) {
+      return {
+        ok: false,
+        deviceIds,
+        onlineById,
+        apiCalls,
+        error: {
+          keyIndex: entry.keyIndex,
+          accessIdPrefix: entry.accessIdPrefix,
+          code: 'NETWORK_ERROR',
+          msg: err?.message || String(err),
+        },
+      };
+    }
+  }
+
+  return { ok: true, deviceIds, onlineById, apiCalls };
+}
 
 export async function GET(request: Request) {
-    const reqUrl = new URL(request.url);
-    const forceSync = reqUrl.searchParams.get('force') === '1';
+  const reqUrl = new URL(request.url);
+  const forceSync = reqUrl.searchParams.get('force') === '1';
 
-    // 1. Rate Limiting Check (Prevent calls more frequent than 4.5 minutes unless ?force=1)
-    const { data: lastSyncData } = await supabase.from('system_settings').select('value').eq('key', 'last_tuya_sync_time').maybeSingle();
-    if (!forceSync && lastSyncData && lastSyncData.value) {
-       const lastSync = new Date(lastSyncData.value);
-       const now = new Date();
-       const diffMins = (now.getTime() - lastSync.getTime()) / 60000;
-       
-       if (diffMins < 4.5) {
-          console.log('Skipping sync: ' + diffMins + ' mins since last sync');
-          return NextResponse.json({ message: 'Skipped - Rate Limited to 5 mins', api_calls_used: 0 });
-       }
+  // 1. Rate Limiting Check (Prevent calls more frequent than 4.5 minutes unless ?force=1)
+  const { data: settingsRows } = await supabase
+    .from('system_settings')
+    .select('key, value')
+    .in('key', ['last_tuya_sync_time', 'tuya_sync_status', 'tuya_api_keys', 'tuya_device_key_map']);
+
+  const getSetting = (k: string) => settingsRows?.find((r) => r.key === k)?.value;
+
+  const lastSyncVal = getSetting('last_tuya_sync_time');
+  if (!forceSync && lastSyncVal) {
+    const lastSync = new Date(lastSyncVal);
+    const now = new Date();
+    const diffMins = (now.getTime() - lastSync.getTime()) / 60000;
+
+    if (diffMins < 4.5) {
+      console.log('Skipping sync: ' + diffMins + ' mins since last sync');
+      return NextResponse.json({ message: 'Skipped - Rate Limited to 5 mins', api_calls_used: 0 });
     }
-    
-    const checkedAtIso = new Date().toISOString();
-    await supabase.from('system_settings').upsert({ key: 'last_tuya_sync_time', value: checkedAtIso }, { onConflict: 'key' });
+  }
 
-    // ดึง tuya_sync_status เดิมเพื่อเก็บ last_success_at ไว้กรณีรอบนี้ล้มเหลว
-    const { data: prevStatusRow } = await supabase.from('system_settings').select('value').eq('key', 'tuya_sync_status').maybeSingle();
-    const prevLastSuccessAt: string | null = prevStatusRow?.value?.last_success_at || null;
+  const checkedAtIso = new Date().toISOString();
+  await supabase.from('system_settings').upsert({ key: 'last_tuya_sync_time', value: checkedAtIso }, { onConflict: 'key' });
+
+  const prevStatus = getSetting('tuya_sync_status');
+  const prevLastSuccessAt: string | null = prevStatus?.last_success_at || null;
 
   try {
-    type KeyEntry = { keyIndex: number; accessIdPrefix: string; ctx: any };
-    let keyEntries: KeyEntry[] = [];
-    const { data: tuyaSettings } = await supabase.from('system_settings').select('value').eq('key', 'tuya_api_keys').maybeSingle();
+    const keyEntries: KeyEntry[] = [];
+    const tuyaSettingsVal = getSetting('tuya_api_keys');
 
-    if (tuyaSettings?.value?.keys && Array.isArray(tuyaSettings.value.keys)) {
-      tuyaSettings.value.keys.forEach((k: any, idx: number) => {
+    if (tuyaSettingsVal?.keys && Array.isArray(tuyaSettingsVal.keys)) {
+      tuyaSettingsVal.keys.forEach((k: any, idx: number) => {
         if (k?.accessId && k?.accessSecret) {
-          keyEntries.push({
-            keyIndex: idx + 1,
-            accessIdPrefix: String(k.accessId).slice(0, 6),
-            ctx: new TuyaContext({
-              baseUrl: 'https://openapi-sg.iotbing.com',
-              accessKey: k.accessId,
-              secretKey: k.accessSecret,
-            }),
-          });
+          const accessId = String(k.accessId).trim();
+          const accessSecret = String(k.accessSecret).trim();
+          if (accessId && accessSecret) {
+            keyEntries.push({
+              keyIndex: idx + 1,
+              accessId,
+              accessIdPrefix: accessId.slice(0, 6),
+              ctx: new TuyaContext({
+                baseUrl: 'https://openapi-sg.iotbing.com',
+                accessKey: accessId,
+                secretKey: accessSecret,
+              }),
+            });
+          }
         }
       });
-    } else if (tuyaSettings?.value?.accessId && tuyaSettings?.value?.accessSecret) {
+    } else if (tuyaSettingsVal?.accessId && tuyaSettingsVal?.accessSecret) {
+      const accessId = String(tuyaSettingsVal.accessId).trim();
+      const accessSecret = String(tuyaSettingsVal.accessSecret).trim();
       keyEntries.push({
         keyIndex: 1,
-        accessIdPrefix: String(tuyaSettings.value.accessId).slice(0, 6),
+        accessId,
+        accessIdPrefix: accessId.slice(0, 6),
         ctx: new TuyaContext({
           baseUrl: 'https://openapi-sg.iotbing.com',
-          accessKey: tuyaSettings.value.accessId,
-          secretKey: tuyaSettings.value.accessSecret,
+          accessKey: accessId,
+          secretKey: accessSecret,
         }),
       });
     }
 
     if (keyEntries.length === 0) {
       if (process.env.TUYA_ACCESS_ID && process.env.TUYA_ACCESS_SECRET) {
+        const accessId = process.env.TUYA_ACCESS_ID.trim();
         keyEntries.push({
           keyIndex: 1,
-          accessIdPrefix: String(process.env.TUYA_ACCESS_ID).slice(0, 6),
+          accessId,
+          accessIdPrefix: accessId.slice(0, 6),
           ctx: new TuyaContext({
             baseUrl: 'https://openapi-sg.iotbing.com',
-            accessKey: process.env.TUYA_ACCESS_ID,
-            secretKey: process.env.TUYA_ACCESS_SECRET,
+            accessKey: accessId,
+            secretKey: process.env.TUYA_ACCESS_SECRET.trim(),
           }),
         });
       } else {
@@ -84,11 +192,15 @@ export async function GET(request: Request) {
             failed_count: 0,
             active_key_indices: [],
             failed_key_errors: [],
+            auto_switched_from_keys: [],
           },
         }, { onConflict: 'key' });
         return NextResponse.json({ error: 'Missing Tuya credentials.' }, { status: 400 });
       }
     }
+
+    const entryByAccessId = new Map<string, KeyEntry>();
+    keyEntries.forEach((e) => entryByAccessId.set(e.accessId, e));
 
     const { data: rooms, error: dbError } = await supabase
       .from('rooms')
@@ -99,91 +211,224 @@ export async function GET(request: Request) {
     if (dbError) throw dbError;
     if (!rooms || rooms.length === 0) return NextResponse.json({ message: 'No devices to sync.' });
 
-    const deviceIds: string[] = rooms.map(r => r.tuya_device_id).filter(Boolean);
+    const uniqueDeviceIds: string[] = Array.from(
+      new Set(rooms.map((r) => String(r.tuya_device_id || '').trim()).filter(Boolean))
+    );
 
-    const CHUNK_SIZE = 20; 
-    const tuyaData: any[] = [];
+    // โหลดแผนที่จับคู่ device_id -> accessId เพื่อแยกกลุ่มยิง API ตามบัญชีเจ้าของ (ป้องกันส่งข้ามบัญชีแล้ว Tuya ตีกลับ 1106 ทั้งชุด)
+    const savedMapRaw = getSetting('tuya_device_key_map');
+    const deviceKeyMap: Record<string, string> =
+      savedMapRaw && typeof savedMapRaw === 'object' ? { ...savedMapRaw } : {};
+    let deviceKeyMapDirty = false;
+
+    const tuyaDataByDeviceId = new Map<string, any>();
     const deviceOnlineByTuyaId: Record<string, boolean> = {};
-    const failedDevices: { id: any; error: string }[] = [];
+    const failedDevices: { id: string; error: string }[] = [];
     const activeKeySet = new Set<number>();
-    const failedKeyMap = new Map<number, { keyIndex: number; accessIdPrefix: string; code: any; msg: string }>();
+    const failedKeyMap = new Map<number, KeyErrorInfo>();
     let apiCallsMade = 0;
-    
-    for (let i = 0; i < deviceIds.length; i += CHUNK_SIZE) {
-      let remainingChunkIds: string[] = deviceIds.slice(i, i + CHUNK_SIZE);
-      let lastErrorMsg: string | null = null;
 
-      for (let idx = 0; idx < keyEntries.length && remainingChunkIds.length > 0; idx++) {
-        const entry = keyEntries[idx];
+    // ฟังก์ชันช่วยดึงสถานะ + ออนไลน์จริงสำหรับชุด device_id ที่อยู่ใต้บัญชีเดียวกัน
+    const fetchGroupedBatch = async (entry: KeyEntry, ids: string[]): Promise<{ ok: boolean; unreturned: string[]; err?: KeyErrorInfo }> => {
+      const unreturned: string[] = [];
+      for (let i = 0; i < ids.length; i += CHUNK_SIZE) {
+        const chunk = ids.slice(i, i + CHUNK_SIZE);
         try {
           apiCallsMade++;
-          const deviceIdsString = remainingChunkIds.join(',');
           const response = await entry.ctx.request({
             method: 'GET',
-            path: '/v1.0/iot-03/devices/status?device_ids=' + deviceIdsString,
+            path: '/v1.0/iot-03/devices/status?device_ids=' + chunk.join(','),
           });
-          
-          if (response.success && Array.isArray(response.result)) {
-            if (response.result.length > 0) {
-              activeKeySet.add(entry.keyIndex);
-              tuyaData.push(...response.result);
-              const returnedIds = new Set(response.result.map((d: any) => d.id));
-              const matchedIds = remainingChunkIds.filter(id => returnedIds.has(id));
-              remainingChunkIds = remainingChunkIds.filter(id => !returnedIds.has(id));
 
-              // ดึงสถานะออนไลน์จริงของอุปกรณ์จาก Tuya (online: true/false) เพื่อแยกสถานะ Wi-Fi จริงออกจากสถานะ API
-              if (matchedIds.length > 0) {
-                try {
-                  apiCallsMade++;
-                  const infoResp = await entry.ctx.request({
-                    method: 'GET',
-                    path: '/v1.0/iot-03/devices?device_ids=' + matchedIds.join(','),
-                  });
-                  const infoList = Array.isArray(infoResp?.result?.list)
-                    ? infoResp.result.list
-                    : Array.isArray(infoResp?.result)
-                    ? infoResp.result
-                    : [];
-                  infoList.forEach((dev: any) => {
-                    if (dev?.id && typeof dev.online === 'boolean') {
-                      deviceOnlineByTuyaId[dev.id] = dev.online;
-                    }
-                  });
-                } catch {}
+          if (response?.success && Array.isArray(response.result)) {
+            activeKeySet.add(entry.keyIndex);
+            const returnedSet = new Set<string>();
+            for (const item of response.result) {
+              if (item?.id) {
+                tuyaDataByDeviceId.set(item.id, item);
+                returnedSet.add(item.id);
               }
             }
+            const matchedIds = chunk.filter((id) => returnedSet.has(id));
+            chunk.forEach((id) => {
+              if (!returnedSet.has(id)) unreturned.push(id);
+            });
+
+            // ดึงสถานะออนไลน์จริงของกลุ่มอุปกรณ์ในบัญชีเดียวกันนี้
+            if (matchedIds.length > 0) {
+              try {
+                apiCallsMade++;
+                const infoResp = await entry.ctx.request({
+                  method: 'GET',
+                  path: '/v1.0/iot-03/devices?device_ids=' + matchedIds.join(','),
+                });
+                const infoList = Array.isArray(infoResp?.result?.list)
+                  ? infoResp.result.list
+                  : Array.isArray(infoResp?.result)
+                  ? infoResp.result
+                  : [];
+                infoList.forEach((dev: any) => {
+                  if (dev?.id && typeof dev.online === 'boolean') {
+                    deviceOnlineByTuyaId[dev.id] = dev.online;
+                  }
+                });
+              } catch {}
+            }
           } else {
-            const errCode = response?.code ?? 'API_ERROR';
-            const errMsg = response?.msg || 'Tuya API returned success=false';
-            lastErrorMsg = `code ${errCode}: ${errMsg}`;
-            if (!failedKeyMap.has(entry.keyIndex)) {
-              failedKeyMap.set(entry.keyIndex, {
+            return {
+              ok: false,
+              unreturned: ids.slice(i),
+              err: {
                 keyIndex: entry.keyIndex,
                 accessIdPrefix: entry.accessIdPrefix,
-                code: errCode,
-                msg: errMsg,
-              });
-            }
+                code: response?.code ?? 'API_ERROR',
+                msg: response?.msg || 'Tuya API returned success=false',
+              },
+            };
           }
         } catch (err: any) {
-          lastErrorMsg = err?.message || String(err);
-          if (!failedKeyMap.has(entry.keyIndex)) {
-            failedKeyMap.set(entry.keyIndex, {
+          return {
+            ok: false,
+            unreturned: ids.slice(i),
+            err: {
               keyIndex: entry.keyIndex,
               accessIdPrefix: entry.accessIdPrefix,
               code: 'NETWORK_ERROR',
-              msg: lastErrorMsg || 'Network error',
-            });
-          }
+              msg: err?.message || String(err),
+            },
+          };
         }
       }
+      return { ok: true, unreturned };
+    };
 
-      if (remainingChunkIds.length > 0) {
-        console.error('Unresolved devices in chunk:', remainingChunkIds, lastErrorMsg);
-        remainingChunkIds.forEach(id => failedDevices.push({ id, error: lastErrorMsg || 'Device not returned in any configured Tuya account' }));
+    // ขั้นที่ 1: จัดกลุ่มอุปกรณ์ที่รู้จักบัญชีเจ้าของอยู่แล้ว
+    const groupedByAccessId = new Map<string, string[]>();
+    const unmappedIds: string[] = [];
+
+    for (const devId of uniqueDeviceIds) {
+      const mappedAccessId = deviceKeyMap[devId];
+      if (mappedAccessId && entryByAccessId.has(mappedAccessId)) {
+        if (!groupedByAccessId.has(mappedAccessId)) groupedByAccessId.set(mappedAccessId, []);
+        groupedByAccessId.get(mappedAccessId)!.push(devId);
+      } else {
+        unmappedIds.push(devId);
       }
     }
 
+    // ขั้นที่ 2: ยิงดึงข้อมูลเฉพาะกลุ่มที่มีแผนที่แล้ว (เร็วและประหยัดโควตาที่สุด)
+    const needsDiscoveryIds = new Set<string>(unmappedIds);
+
+    for (const [accessId, ids] of groupedByAccessId.entries()) {
+      const entry = entryByAccessId.get(accessId)!;
+      const res = await fetchGroupedBatch(entry, ids);
+      if (!res.ok) {
+        // หากกลุ่มนี้ล้มเหลว (อาจเกิดจากอุปกรณ์ย้ายบัญชี หรือคีย์นี้หมดอายุ) -> ส่งเข้า Auto-Discovery เพื่อแยกแยะให้ชัดเจน
+        res.unreturned.forEach((id) => needsDiscoveryIds.add(id));
+      } else {
+        res.unreturned.forEach((id) => needsDiscoveryIds.add(id));
+      }
+    }
+
+    // ขั้นที่ 3: Auto-Discovery (ทำงานเฉพาะเมื่อมีห้องใหม่ / เปลี่ยนคีย์ / มี batch ล้มเหลว / กด force=1 แล้วมีอุปกรณ์ตกหล่น)
+    if (needsDiscoveryIds.size > 0) {
+      const discoveredByAccessId = new Map<string, Set<string>>();
+      for (const entry of keyEntries) {
+        const disc = await discoverAccountDevices(entry);
+        apiCallsMade += disc.apiCalls;
+        if (disc.ok) {
+          discoveredByAccessId.set(entry.accessId, new Set(disc.deviceIds));
+          Object.entries(disc.onlineById).forEach(([devId, isOn]) => {
+            if (deviceOnlineByTuyaId[devId] === undefined) {
+              deviceOnlineByTuyaId[devId] = isOn;
+            }
+          });
+        } else if (disc.error) {
+          failedKeyMap.set(entry.keyIndex, disc.error);
+        }
+      }
+
+      // จับคู่อุปกรณ์ที่ค้างอยู่กับบัญชีเจ้าของที่แท้จริง
+      const retryGroups = new Map<string, string[]>();
+      const stillUnknownIds: string[] = [];
+
+      for (const devId of Array.from(needsDiscoveryIds)) {
+        let matchedEntry: KeyEntry | null = null;
+        for (const entry of keyEntries) {
+          const ownSet = discoveredByAccessId.get(entry.accessId);
+          if (ownSet && ownSet.has(devId)) {
+            matchedEntry = entry;
+            break;
+          }
+        }
+        if (matchedEntry) {
+          if (deviceKeyMap[devId] !== matchedEntry.accessId) {
+            deviceKeyMap[devId] = matchedEntry.accessId;
+            deviceKeyMapDirty = true;
+          }
+          if (!retryGroups.has(matchedEntry.accessId)) retryGroups.set(matchedEntry.accessId, []);
+          retryGroups.get(matchedEntry.accessId)!.push(devId);
+        } else {
+          stillUnknownIds.push(devId);
+        }
+      }
+
+      // ยิงดึงข้อมูลตามกลุ่มใหม่ที่แยกบัญชีเจ้าของเรียบร้อยแล้ว
+      for (const [accessId, ids] of retryGroups.entries()) {
+        const entry = entryByAccessId.get(accessId)!;
+        const res = await fetchGroupedBatch(entry, ids);
+        if (!res.ok && res.err) {
+          failedKeyMap.set(entry.keyIndex, res.err);
+          res.unreturned.forEach((id) =>
+            failedDevices.push({ id, error: `code ${res.err!.code}: ${res.err!.msg}` })
+          );
+        }
+      }
+
+      // กรณีอุปกรณ์ไม่ได้อยู่ในรายการ v2.0 ของบัญชีใดเลย (เช่น ถูกลบจากแอป หรือ device_id ผิด) -> ลองยิงเดี่ยวทีละบัญชีเป็นด่านสุดท้าย
+      for (const devId of stillUnknownIds) {
+        let resolved = false;
+        let lastErr = 'Device not found in any configured Tuya account';
+        for (const entry of keyEntries) {
+          if (failedKeyMap.has(entry.keyIndex)) continue;
+          try {
+            apiCallsMade++;
+            const singleResp = await entry.ctx.request({
+              method: 'GET',
+              path: '/v1.0/iot-03/devices/status?device_ids=' + devId,
+            });
+            if (singleResp?.success && Array.isArray(singleResp.result) && singleResp.result.length > 0) {
+              activeKeySet.add(entry.keyIndex);
+              tuyaDataByDeviceId.set(devId, singleResp.result[0]);
+              deviceKeyMap[devId] = entry.accessId;
+              deviceKeyMapDirty = true;
+              resolved = true;
+              break;
+            } else if (singleResp && !singleResp.success) {
+              lastErr = `code ${singleResp.code}: ${singleResp.msg}`;
+            }
+          } catch (e: any) {
+            lastErr = e?.message || String(e);
+          }
+        }
+        if (!resolved) {
+          if (deviceKeyMap[devId]) {
+            delete deviceKeyMap[devId];
+            deviceKeyMapDirty = true;
+          }
+          failedDevices.push({ id: devId, error: lastErr });
+        }
+      }
+    }
+
+    if (deviceKeyMapDirty) {
+      await supabase.from('system_settings').upsert(
+        { key: 'tuya_device_key_map', value: deviceKeyMap },
+        { onConflict: 'key' }
+      );
+    }
+
+    const tuyaData = Array.from(tuyaDataByDeviceId.values());
     const failedKeyErrors = Array.from(failedKeyMap.values());
     const activeKeyIndices = Array.from(activeKeySet).sort((a, b) => a - b);
     const primaryError = failedKeyErrors[0] || null;
@@ -191,7 +436,7 @@ export async function GET(request: Request) {
       (e) => PERMISSION_ERROR_CODES.has(Number(e.code)) || String(e.msg || '').toLowerCase().includes('permission')
     );
 
-    if (tuyaData.length === 0 && failedDevices.length > 0) {
+    if (tuyaData.length === 0 && (failedDevices.length > 0 || failedKeyErrors.length > 0)) {
       await supabase.from('system_settings').upsert({
         key: 'tuya_sync_status',
         value: {
@@ -222,43 +467,48 @@ export async function GET(request: Request) {
       );
     }
 
-    const logs: { room_id: any; wattage: number; online?: boolean }[] = [];
+    const logs: { room_id: any; wattage: number; online: boolean }[] = [];
     const onlineMapUpdates: Record<string, { online: boolean; checked_at: string }> = {};
-    for (const device of tuyaData) {
-      const room = rooms.find(r => r.tuya_device_id === device.id);
-      if (!room) continue;
+
+    for (const room of rooms) {
+      const devId = String(room.tuya_device_id || '').trim();
+      const device = tuyaDataByDeviceId.get(devId);
+      if (!device) continue;
 
       const powerStatus = device.status?.find((s: any) => s.code === 'cur_power');
       let wattage: number | null = null;
       if (powerStatus && powerStatus.value !== undefined) {
-         wattage = Number(powerStatus.value) / 10;
+        wattage = Number(powerStatus.value) / 10;
       } else {
-         const anyPower = device.status?.find((s: any) => s.code.includes('power') || s.code.includes('watt'));
-         if (anyPower && anyPower.value !== undefined) wattage = Number(anyPower.value) / 10;
+        const anyPower = device.status?.find((s: any) => s.code.includes('power') || s.code.includes('watt'));
+        if (anyPower && anyPower.value !== undefined) wattage = Number(anyPower.value) / 10;
       }
 
-      const realOnline = typeof deviceOnlineByTuyaId[device.id] === 'boolean' ? deviceOnlineByTuyaId[device.id] : true;
+      const realOnline = typeof deviceOnlineByTuyaId[devId] === 'boolean' ? deviceOnlineByTuyaId[devId] : true;
       onlineMapUpdates[room.id] = { online: realOnline, checked_at: checkedAtIso };
-      
+
       if (wattage !== null) {
-        logs.push({ room_id: room.id, wattage: wattage, online: realOnline });
+        logs.push({ room_id: room.id, wattage: realOnline ? wattage : 0, online: realOnline });
       }
     }
 
     if (logs.length > 0) {
       const nowIso = new Date().toISOString();
-      await supabase.from('energy_logs').insert(logs.map(({ room_id, wattage }) => ({ room_id, wattage })));
+      // บันทึก energy_logs เฉพาะเครื่องที่ออนไลน์จริง (ป้องกันค่าวัตต์ค้างของเครื่องที่หลุด Wi-Fi ไปทำให้เกิดแถวแดงปลอม และให้หน้าอุปกรณ์ออฟไลน์จับช่องว่างได้ตรงจริง)
+      const onlineLogs = logs.filter((l) => l.online);
+      if (onlineLogs.length > 0) {
+        await supabase.from('energy_logs').insert(onlineLogs.map(({ room_id, wattage }) => ({ room_id, wattage })));
+      }
       await Promise.all(
-        logs.map(log =>
+        logs.map((log) =>
           supabase.from('rooms').update({
-            ...(log.online !== false ? { last_active_at: nowIso } : {}),
-            latest_wattage: log.wattage
+            ...(log.online ? { last_active_at: nowIso } : {}),
+            latest_wattage: log.wattage,
           }).eq('id', log.room_id)
         )
       );
     }
 
-    // บันทึกแผนที่สถานะออนไลน์จริงของแต่ละอุปกรณ์ + สถานะการซิงค์ล่าสุด
     const autoSwitchedFromKeys = failedKeyErrors
       .filter((e) => !activeKeySet.has(e.keyIndex))
       .map((e) => e.keyIndex);
@@ -302,33 +552,31 @@ export async function GET(request: Request) {
     if (apiCallsMade > 0) {
       const { data: quotaSetting } = await supabase.from('system_settings').select('value').eq('key', 'tuya_api_quota').maybeSingle();
       if (quotaSetting && quotaSetting.value) {
-         let quota = quotaSetting.value;
-         
-         const lastReset = new Date(quota.last_reset_date || new Date().toISOString());
-         const now = new Date();
-         const daysSinceReset = (now.getTime() - lastReset.getTime()) / (1000 * 3600 * 24);
-         
-         if (daysSinceReset >= 30) {
-            quota.calls_used_this_month = apiCallsMade;
-            quota.last_reset_date = now.toISOString();
-         } else {
-            quota.calls_used_this_month = (Number(quota.calls_used_this_month) || 0) + apiCallsMade;
-         }
-         
-         await supabase.from('system_settings').update({ value: quota }).eq('key', 'tuya_api_quota');
+        const quota = quotaSetting.value;
+        const lastReset = new Date(quota.last_reset_date || new Date().toISOString());
+        const now = new Date();
+        const daysSinceReset = (now.getTime() - lastReset.getTime()) / (1000 * 3600 * 24);
+
+        if (daysSinceReset >= 30) {
+          quota.calls_used_this_month = apiCallsMade;
+          quota.last_reset_date = now.toISOString();
+        } else {
+          quota.calls_used_this_month = (Number(quota.calls_used_this_month) || 0) + apiCallsMade;
+        }
+
+        await supabase.from('system_settings').update({ value: quota }).eq('key', 'tuya_api_quota');
       }
     }
 
-    return NextResponse.json({ 
-      success: true, 
+    return NextResponse.json({
+      success: true,
       processed_devices: logs.length,
       api_calls_used: apiCallsMade,
       active_key_indices: activeKeyIndices,
       auto_switched_from_keys: autoSwitchedFromKeys,
       failed_devices: failedDevices,
-      data: tuyaData
+      data: tuyaData,
     });
-
   } catch (error: any) {
     console.error('Cron Error:', error);
     await supabase.from('system_settings').upsert({
