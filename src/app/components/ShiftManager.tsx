@@ -211,7 +211,9 @@ export default function ShiftManager({ compact = false, hideExpense = false }: S
       setCloseReserve(keyDep.total);
       setCloseReserveRooms(keyDep.rooms);
       setCarriedToNextShift(0);
-      const initNet = (d?.drawer || 0) - keyDep.total;
+      // d.drawer หักมัดจำกุญแจของกะนี้ (keyDepositPlaced) และค่าใช้จ่ายเรียบร้อยแล้ว ตรงกับรายงานการเงิน (ข้อ 10) 100%
+      // ไม่หักมัดจำกุญแจสะสมของทั้งตึก (keyDep.total) ซ้ำอีก
+      const initNet = d?.drawer || 0;
       setNegCloseMode("manager_topup");
       setActualSend(initNet);
       setCloseLoading(false);
@@ -406,8 +408,9 @@ export default function ShiftManager({ compact = false, hideExpense = false }: S
     nextShiftReceiverSigRef.current?.clear();
   };
 
+  // drawerCash คือเงินสดในเก๊ะตามระบบ (หักมัดจำกุญแจของกะนี้ + ค่าใช้จ่าย + ส่งระหว่างกะแล้ว ตรงกับข้อ 10 ของรายงานการเงิน)
   const drawerCash = closeDrawer?.drawer || 0;
-  const netCashBeforeCarry = drawerCash - closeReserve;
+  const netCashBeforeCarry = drawerCash;
   const isShortForReserve = netCashBeforeCarry < 0;
   const isManagerTopupNow = isShortForReserve && negCloseMode === "manager_topup";
   const carriedNum = isShortForReserve
@@ -420,11 +423,7 @@ export default function ShiftManager({ compact = false, hideExpense = false }: S
       ? 0
       : netCashBeforeCarry
     : netCashBeforeCarry - carriedNum;
-  const nextShiftDrawerTotal = isShortForReserve
-    ? negCloseMode === "leave_as_is"
-      ? Math.max(0, drawerCash)
-      : closeReserve
-    : closeReserve + carriedNum;
+  const nextShiftDrawerTotal = isShortForReserve ? 0 : carriedNum;
   const actualSendNum = actualSend === "" ? 0 : Number(actualSend);
   const sendDiff = actualSendNum - requiredSend; // + เกิน / - ขาด
   // กติกาปิดรอบวัน: ติ๊กได้ตั้งแต่ 05:30 น. ของวันถัดไป / ตั้งแต่ 06:30 น. บังคับเป็นกะสุดท้ายของวันอัตโนมัติ
@@ -1069,24 +1068,30 @@ export default function ShiftManager({ compact = false, hideExpense = false }: S
                     <span>+ รับเงินสด</span>
                     <span className="font-bold">+{fmt(closeDrawer?.cashIn || 0)}</span>
                   </div>
+                  {(closeDrawer?.keyDepositPlaced || 0) > 0 && (
+                    <div className="flex justify-between text-amber-800 font-bold">
+                      <span>- หักมัดจำกุญแจเข้าซอง (กะนี้)</span>
+                      <span>-{fmt(closeDrawer?.keyDepositPlaced || 0)}</span>
+                    </div>
+                  )}
                   {(closeDrawer?.expenses || 0) > 0 || (closeDrawer?.refunds || 0) > 0 ? (
                     <>
                       {(closeDrawer?.expenses || 0) > 0 && (
                         <div className="flex justify-between text-rose-600">
-                          <span>- ค่าใช้จ่ายเงินสด</span>
+                          <span>- ค่าใช้จ่ายเงินสดในกะ</span>
                           <span className="font-bold">-{fmt(closeDrawer?.expenses || 0)}</span>
                         </div>
                       )}
                       {(closeDrawer?.refunds || 0) > 0 && (
                         <div className="flex justify-between text-rose-600">
-                          <span>- คืนเงินสด/มัดจำ</span>
+                          <span>- คืนเงินทอนสด</span>
                           <span className="font-bold">-{fmt(closeDrawer?.refunds || 0)}</span>
                         </div>
                       )}
                     </>
                   ) : (
                     <div className="flex justify-between text-rose-600">
-                      <span>- รายจ่าย / คืนเงินสด</span>
+                      <span>- ค่าใช้จ่าย / คืนเงินทอนสด</span>
                       <span className="font-bold">-฿0</span>
                     </div>
                   )}
@@ -1096,14 +1101,6 @@ export default function ShiftManager({ compact = false, hideExpense = false }: S
                       <span className="font-bold">-{fmt(closeDrawer?.handedOut || 0)}</span>
                     </div>
                   )}
-                  <div className="flex justify-between font-black text-slate-900 text-sm pt-1 border-t border-slate-200">
-                    <span>= เงินสดในลิ้นชัก</span>
-                    <span>{fmt(drawerCash)}</span>
-                  </div>
-                  <div className="flex justify-between text-amber-800 font-bold">
-                    <span>- หักมัดจำกุญแจ ({closeReserveRooms.length} ห้อง)</span>
-                    <span>-{fmt(closeReserve)}</span>
-                  </div>
                   {carriedNum > 0 && (
                     <div className="flex justify-between text-indigo-700 font-bold">
                       <span>- เงินทอนทิ้งไว้กะหน้า</span>
@@ -1117,25 +1114,28 @@ export default function ShiftManager({ compact = false, hideExpense = false }: S
                   >
                     <span>
                       {isShortForReserve
-                        ? "⚠️ ขาดเงินมัดจำ (ต้องเติม)"
-                        : "👉 ยอดต้องส่งผู้จัดการ"}
+                        ? "⚠️ ยอดเงินสดในกะติดลบ (ต้องเบิกชดเชย)"
+                        : "👉 ยอดเงินสดในเก๊ะที่ต้องส่งผู้จัดการ"}
                     </span>
                     <span>{fmt(Math.abs(isShortForReserve ? netCashBeforeCarry : requiredSend))}</span>
                   </div>
-                  <div className="mt-1 pt-1.5 border-t border-dashed border-slate-200 flex justify-between items-center text-xs font-black text-indigo-900 bg-indigo-50/80 px-2.5 py-1.5 rounded-lg">
-                    <span>📌 เงินทิ้งไว้ในลิ้นชักให้กะหน้า</span>
-                    <span>
-                      {fmt(nextShiftDrawerTotal)}
-                      {carriedNum > 0 ? ` (มัดจำ ${fmt(closeReserve)} + ทอน ${fmt(carriedNum)})` : ""}
-                    </span>
+                  <div className="mt-1 pt-1.5 border-t border-dashed border-slate-200 flex justify-between items-center text-[11px] font-bold text-amber-900 bg-amber-50/80 px-2.5 py-1.5 rounded-lg">
+                    <span>🔑 ซองมัดจำกุญแจแยกต่างหาก ({closeReserveRooms.length} ห้อง)</span>
+                    <span>{fmt(closeReserve)}</span>
                   </div>
+                  {carriedNum > 0 && (
+                    <div className="flex justify-between items-center text-xs font-black text-indigo-900 bg-indigo-50/80 px-2.5 py-1.5 rounded-lg">
+                      <span>📌 เงินทอนส่งมอบกะถัดไป</span>
+                      <span>{fmt(carriedNum)}</span>
+                    </div>
+                  )}
                 </div>
 
                 {isShortForReserve ? (
-                  /* กรณีเงินสดในลิ้นชักน้อยกว่ามัดจำกุญแจ (ติดลบ): ให้เลือก 2 ปุ่มสั้นๆ เข้าใจง่าย */
+                  /* กรณีเงินสดสุทธิในกะติดลบ (เช่น รับโอนรวมมัดจำกุญแจ หรือมีค่าใช้จ่ายเกินเงินสดรับ): เลือกวิธีปิดกะได้และยังกรอกยอดส่งจริงได้ */
                   <div className="rounded-xl border-2 border-rose-200 bg-rose-50/60 p-3 space-y-2">
                     <div className="text-xs font-black text-rose-950">
-                      🛠️ มีเงินในลิ้นชัก {fmt(drawerCash)} (ขาดค่ามัดจำ {fmt(Math.abs(netCashBeforeCarry))}) เลือกวิธีปิดกะ:
+                      🛠️ เงินสดสุทธิในกะติดลบ {fmt(Math.abs(netCashBeforeCarry))} (เช่น โอนรวมมัดจำ/รายจ่ายเกินสด) เลือกวิธีปิดกะ:
                     </div>
                     <div className="grid grid-cols-2 gap-2">
                       <button
@@ -1150,9 +1150,9 @@ export default function ShiftManager({ compact = false, hideExpense = false }: S
                             : "bg-white hover:bg-rose-50 text-slate-800 border-slate-200"
                         }`}
                       >
-                        <div className="text-xs font-black">➕ ผู้จัดการเติม {fmt(Math.abs(netCashBeforeCarry))}</div>
+                        <div className="text-xs font-black">➕ เบิกผู้จัดการ {fmt(Math.abs(netCashBeforeCarry))}</div>
                         <div className={`text-[10px] mt-0.5 ${negCloseMode === "manager_topup" ? "text-rose-100" : "text-slate-500"}`}>
-                          ลิ้นชักครบมัดจำ {fmt(closeReserve)}
+                          ผู้จัดการเซ็นจ่ายชดเชยเข้าซองมัดจำ
                         </div>
                       </button>
 
@@ -1168,24 +1168,31 @@ export default function ShiftManager({ compact = false, hideExpense = false }: S
                             : "bg-white hover:bg-indigo-50 text-slate-800 border-slate-200"
                         }`}
                       >
-                        <div className="text-xs font-black">⏭️ ยังไม่เติม (ส่ง ฿0)</div>
+                        <div className="text-xs font-black">⏭️ ยังไม่เบิก / กรอกยอดส่งเอง</div>
                         <div className={`text-[10px] mt-0.5 ${negCloseMode === "leave_as_is" ? "text-indigo-100" : "text-slate-500"}`}>
-                          ทิ้งเงินไว้เท่าที่มี {fmt(Math.max(0, drawerCash))}
+                          บันทึกส่ง ฿0 หรือระบุเงินสดที่ส่งจริง
                         </div>
                       </button>
                     </div>
 
-                    <div className="rounded-lg bg-white border border-slate-200 px-3 py-2 text-xs font-bold text-slate-800">
-                      {negCloseMode === "manager_topup" ? (
-                        <span className="text-emerald-700">
-                          ✅ ผู้จัดการเติมเงิน <b>{fmt(Math.abs(netCashBeforeCarry))}</b> เข้าลิ้นชัก (ผู้จัดการเซ็นส่ง + พนักงานเซ็นรับด้านล่าง) • ทิ้งเงินไว้ <b>{fmt(closeReserve)}</b>
-                        </span>
-                      ) : (
-                        <span className="text-indigo-800">
-                          ✅ ยังไม่เติมเงิน • ทิ้งเงินที่มีในลิ้นชัก <b>{fmt(Math.max(0, drawerCash))}</b> ไว้ให้กะหน้า
-                        </span>
-                      )}
-                    </div>
+                    {negCloseMode === "leave_as_is" ? (
+                      <div className="rounded-lg bg-white border border-indigo-200 px-3 py-2 space-y-1.5">
+                        <label className="block text-[11px] font-bold text-indigo-950">
+                          💵 ยอดเงินสดที่ส่งมอบจริง (ใส่ 0 ได้หากไม่มีเงินสดส่ง)
+                        </label>
+                        <input
+                          type="number"
+                          value={actualSend}
+                          onChange={(e) => setActualSend(e.target.value === "" ? "" : Number(e.target.value))}
+                          className="w-full px-3 py-1.5 rounded-lg border border-indigo-300 font-black text-sm text-indigo-950 focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                          placeholder="0"
+                        />
+                      </div>
+                    ) : (
+                      <div className="rounded-lg bg-white border border-slate-200 px-3 py-2 text-xs font-bold text-emerald-700">
+                        ✅ ผู้จัดการเติม/เบิกชดเชย <b>{fmt(Math.abs(netCashBeforeCarry))}</b> (ผู้จัดการเซ็นส่ง + พนักงานเซ็นรับด้านล่าง)
+                      </div>
+                    )}
                   </div>
                 ) : (
                   /* กรณีปกติ (มีเงินสดเท่ากับหรือมากกว่ามัดจำกุญแจ) */

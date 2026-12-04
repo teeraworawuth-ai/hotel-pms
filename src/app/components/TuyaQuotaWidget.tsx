@@ -3,25 +3,63 @@
 import React, { useState, useEffect } from 'react';
 import { supabase } from '@/lib/supabase';
 
-export default function TuyaQuotaWidget() {
+type TuyaSyncStatus = {
+  ok: boolean;
+  checked_at?: string;
+  last_success_at?: string | null;
+  error_code?: string | number | null;
+  error_msg?: string | null;
+  is_permission_error?: boolean;
+  processed_devices?: number;
+  failed_count?: number;
+  active_key_indices?: number[];
+  failed_key_errors?: { keyIndex: number; accessIdPrefix: string; code: string | number; msg: string }[];
+  auto_switched_from_keys?: number[];
+};
+
+const formatThaiDateTime = (iso?: string | null) => {
+  if (!iso) return 'ไม่พบประวัติ';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return 'ไม่พบประวัติ';
+  return d.toLocaleString('th-TH', {
+    day: 'numeric',
+    month: 'short',
+    year: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  }) + ' น.';
+};
+
+export default function TuyaQuotaWidget({ refreshKey = 0 }: { refreshKey?: number }) {
   const [quota, setQuota] = useState<any>(null);
+  const [syncStatus, setSyncStatus] = useState<TuyaSyncStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [isEditingReset, setIsEditingReset] = useState(false);
   const [resetDay, setResetDay] = useState(18);
+  const [isEditingStartDate, setIsEditingStartDate] = useState(false);
+  const [startDateInput, setStartDateInput] = useState('');
 
   const fetchQuota = async () => {
     setLoading(true);
     const { data } = await supabase
       .from('system_settings')
-      .select('value')
-      .eq('key', 'tuya_api_quota')
-      .single();
+      .select('key, value')
+      .in('key', ['tuya_api_quota', 'tuya_sync_status']);
 
-    if (data && data.value) {
-      setQuota(data.value);
-      
-      const lastResetDate = new Date(data.value.last_reset_date || new Date().toISOString());
+    const quotaRow = data?.find((r) => r.key === 'tuya_api_quota')?.value;
+    const statusRow = data?.find((r) => r.key === 'tuya_sync_status')?.value as TuyaSyncStatus | undefined;
+
+    if (quotaRow) {
+      setQuota(quotaRow);
+      const lastResetDate = new Date(quotaRow.last_reset_date || new Date().toISOString());
       setResetDay(lastResetDate.getDate());
+      const startDate = new Date(quotaRow.key_start_date || new Date().toISOString());
+      if (!Number.isNaN(startDate.getTime())) {
+        setStartDateInput(startDate.toISOString().slice(0, 10));
+      }
+    }
+    if (statusRow) {
+      setSyncStatus(statusRow);
     }
     setLoading(false);
   };
@@ -31,7 +69,20 @@ export default function TuyaQuotaWidget() {
     // Auto refresh every 5 mins
     const intv = setInterval(fetchQuota, 5 * 60 * 1000);
     return () => clearInterval(intv);
-  }, []);
+  }, [refreshKey]);
+
+  const handleSaveStartDate = async () => {
+    if (!quota || !startDateInput) return;
+    setIsEditingStartDate(false);
+    const parsed = new Date(`${startDateInput}T00:00:00.000Z`);
+    if (Number.isNaN(parsed.getTime())) return;
+    const newQuota = {
+      ...quota,
+      key_start_date: parsed.toISOString(),
+    };
+    await supabase.from('system_settings').update({ value: newQuota }).eq('key', 'tuya_api_quota');
+    setQuota(newQuota);
+  };
 
   const handleSaveResetDay = async () => {
     if (!quota) return;
@@ -111,15 +162,74 @@ export default function TuyaQuotaWidget() {
 
   return (
     <div className="bg-white border border-slate-200 rounded-2xl shadow-sm p-5 mb-6 font-sans">
-      <div className="flex justify-between items-center mb-6">
+      <div className="flex justify-between items-center mb-4">
          <h3 className="text-lg font-black text-slate-800 flex items-center gap-2">
-            📊 ระบบติดตามโควตา API (Tuya API Dashboard)
+            📊 ระบบติดตามโควตาและสถานะเชื่อมต่อ Tuya Cloud
          </h3>
          <button onClick={fetchQuota} className="text-sm bg-slate-100 hover:bg-slate-200 text-slate-600 px-3 py-1.5 rounded-lg font-semibold flex items-center gap-1 transition-colors">
             <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"></path></svg>
             รีเฟรช
          </button>
       </div>
+
+      {/* Live Tuya API Connection Status Banner */}
+      {syncStatus && !syncStatus.ok && (
+        <div className="mb-5 bg-rose-50 border-2 border-rose-300 rounded-xl p-4 text-sm text-rose-900">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+            <div className="font-black text-rose-800 flex items-center gap-2">
+              <span>🚨 การเชื่อมต่อ Tuya Cloud API ขัดข้อง</span>
+              {syncStatus.error_code && (
+                <span className="bg-rose-600 text-white text-xs px-2 py-0.5 rounded font-mono">
+                  Code {syncStatus.error_code}: {syncStatus.error_msg || 'API Error'}
+                </span>
+              )}
+            </div>
+            <span className="text-xs text-rose-600 font-semibold">
+              ซิงค์สำเร็จล่าสุด: {formatThaiDateTime(syncStatus.last_success_at)}
+            </span>
+          </div>
+          {syncStatus.failed_key_errors && syncStatus.failed_key_errors.length > 0 && (
+            <div className="text-xs text-rose-800 mb-2 space-y-0.5">
+              {syncStatus.failed_key_errors.map((e) => (
+                <div key={e.keyIndex} className="font-mono">
+                  • บัญชีที่ {e.keyIndex} ({e.accessIdPrefix}): Code {e.code} — {e.msg}
+                </div>
+              ))}
+            </div>
+          )}
+          <p className="text-xs text-rose-700 leading-relaxed">
+            <strong>สาเหตุ:</strong> {syncStatus.is_permission_error
+              ? 'แพ็กเกจ IoT Core Trial บน Tuya IoT Platform หมดอายุหรือถูกระงับสิทธิ์ (ไม่ใช่ปัญหา Wi-Fi หรือตัววัดไฟในห้องพัก)'
+              : 'ไม่สามารถดึงข้อมูลจากเซิร์ฟเวอร์ Tuya Cloud ได้ในขณะนี้'}
+            <br />
+            <strong>วิธีแก้ไข:</strong> เข้าไปที่ <code className="bg-rose-100 px-1 rounded">iot.tuya.com</code> → Cloud → Cloud Services → กด <strong>Extend Trial Period</strong> (ต่ออายุ 6 เดือน) หรือสร้างบัญชี/โปรเจกต์ใหม่แล้วนำ Access ID / Secret มาวางในช่องด้านล่าง จากนั้นกด <strong>&quot;บันทึกและทดสอบซิงค์ทันที&quot;</strong>
+          </p>
+        </div>
+      )}
+
+      {syncStatus && syncStatus.ok && (syncStatus.auto_switched_from_keys?.length || 0) > 0 && (
+        <div className="mb-5 bg-amber-50 border border-amber-300 rounded-xl p-3.5 text-xs text-amber-900">
+          <div className="font-bold text-amber-800 mb-1">
+            ⚡ ระบบสลับไปใช้คีย์สำรองอัตโนมัติ (Auto-Failover)
+          </div>
+          <p className="text-amber-800 leading-relaxed">
+            บัญชีที่ {syncStatus.auto_switched_from_keys?.join(', ')} ใช้งานไม่ได้ ({syncStatus.error_code ? `Code ${syncStatus.error_code}: ${syncStatus.error_msg}` : 'สิทธิ์หมดอายุ'}) ระบบจึงสลับไปดึงข้อมูลผ่านบัญชีที่ {syncStatus.active_key_indices?.join(', ')} แทนให้โดยอัตโนมัติ (ซิงค์สำเร็จ {syncStatus.processed_devices || 0} อุปกรณ์ เมื่อ {formatThaiDateTime(syncStatus.checked_at)}) — แนะนำเปลี่ยนคีย์ที่หมดอายุเพื่อเก็บไว้เป็นคีย์สำรองรอบถัดไป
+          </p>
+        </div>
+      )}
+
+      {syncStatus && syncStatus.ok && !(syncStatus.auto_switched_from_keys?.length) && (
+        <div className="mb-5 bg-emerald-50 border border-emerald-200 rounded-xl px-4 py-2.5 text-xs text-emerald-800 flex flex-wrap items-center justify-between gap-2">
+          <span className="font-bold flex items-center gap-1.5">
+            <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
+            เชื่อมต่อ Tuya Cloud ปกติ • ซิงค์สำเร็จ {syncStatus.processed_devices || 0} อุปกรณ์
+            {syncStatus.active_key_indices && syncStatus.active_key_indices.length > 0 && (
+              <span className="text-emerald-700 font-normal">(ใช้บัญชีที่ {syncStatus.active_key_indices.join(', ')})</span>
+            )}
+          </span>
+          <span className="text-emerald-600">อัปเดตล่าสุด: {formatThaiDateTime(syncStatus.checked_at)}</span>
+        </div>
+      )}
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
          
@@ -128,26 +238,49 @@ export default function TuyaQuotaWidget() {
               <div>
                   <div className="flex items-center gap-2 mb-3">
                      <span className="text-xl">📅</span>
-                     <h4 className="font-bold text-slate-700">อายุอีเมล (คีย์ Tuya)</h4>
+                     <h4 className="font-bold text-slate-700">อายุอีเมล (คีย์ Tuya — 1+6 เดือน)</h4>
                   </div>
                   
-                  <div className="bg-indigo-50 border border-indigo-100 text-indigo-700 px-3 py-2 rounded-lg text-sm font-semibold flex items-center justify-between mb-4 mt-2">
+                  <div className={`border px-3 py-2 rounded-lg text-sm font-semibold flex items-center justify-between mb-4 mt-2 ${syncStatus && !syncStatus.ok && syncStatus.is_permission_error ? 'bg-rose-50 border-rose-200 text-rose-700' : 'bg-indigo-50 border-indigo-100 text-indigo-700'}`}>
                      <span>สถานะปัจจุบัน:</span>
-                     <span className="bg-indigo-600 text-white px-2 py-0.5 rounded-md text-xs">{currentPhase}</span>
+                     <span className={`${syncStatus && !syncStatus.ok && syncStatus.is_permission_error ? 'bg-rose-600' : 'bg-indigo-600'} text-white px-2 py-0.5 rounded-md text-xs`}>
+                       {syncStatus && !syncStatus.ok && syncStatus.is_permission_error ? 'ถูกปฏิเสธสิทธิ์ (ต้องต่ออายุ/เปลี่ยนคีย์)' : currentPhase}
+                     </span>
                   </div>
                   
                   <div className="flex justify-between text-sm mb-1 mt-2 font-medium">
                      <span className="text-slate-500">ใช้มาแล้ว (รอบนี้): {phaseDaysUsed} วัน</span>
-                     <span className="text-indigo-600 font-bold">เหลืออีก: {phaseDaysLeft} วัน</span>
+                     <span className={`${phaseDaysLeft <= 7 ? 'text-rose-600' : 'text-indigo-600'} font-bold`}>เหลืออีก: {phaseDaysLeft} วัน</span>
                   </div>
                   <div className="w-full bg-slate-200 rounded-full h-2.5 overflow-hidden">
-                     <div className="bg-indigo-500 h-2.5 rounded-full transition-all duration-1000" style={{ width: `${phasePercent}%` }}></div>
+                     <div className={`${phaseDaysLeft <= 7 ? 'bg-rose-500' : 'bg-indigo-500'} h-2.5 rounded-full transition-all duration-1000`} style={{ width: `${phasePercent}%` }}></div>
                   </div>
               </div>
-              <p className="text-xs text-slate-400 mt-4 flex justify-between border-t border-slate-200 pt-3">
-                 <span>รวมเหลือทั้งหมด: <strong className="text-slate-500">{totalDaysLeft} วัน</strong></span>
-                 <span>เริ่ม: {keyStartDate.toLocaleDateString('th-TH', { day: 'numeric', month: 'short', year: '2-digit'})}</span>
-              </p>
+              <div className="text-xs text-slate-400 mt-4 flex justify-between items-center border-t border-slate-200 pt-3 gap-2">
+                 <span>รวมเหลือตามปฏิทิน: <strong className="text-slate-500">{totalDaysLeft} วัน</strong></span>
+                 {isEditingStartDate ? (
+                   <div className="flex items-center gap-1">
+                     <input
+                       type="date"
+                       value={startDateInput}
+                       onChange={(e) => setStartDateInput(e.target.value)}
+                       className="border rounded px-1.5 py-0.5 text-xs text-slate-700"
+                     />
+                     <button onClick={handleSaveStartDate} className="bg-blue-600 text-white px-2 py-0.5 rounded text-[10px] font-bold">
+                       บันทึก
+                     </button>
+                   </div>
+                 ) : (
+                   <button
+                     type="button"
+                     onClick={() => setIsEditingStartDate(true)}
+                     className="underline decoration-dotted hover:text-slate-600"
+                     title="คลิกเพื่อแก้ให้ตรงกับวันเริ่มโปรเจกต์ Tuya จริง"
+                   >
+                     เริ่ม: {keyStartDate.toLocaleDateString('th-TH', { day: 'numeric', month: 'short', year: '2-digit'})} (แก้ไข)
+                   </button>
+                 )}
+              </div>
            </div>
 
            {/* Monthly Quota */}
@@ -191,9 +324,9 @@ export default function TuyaQuotaWidget() {
       </div>
 
       {(totalDaysLeft <= 14 || phaseDaysLeft <= 7 || quotaPercent >= 85) && (
-        <div className="mt-4 bg-amber-50 border border-amber-200 rounded-xl p-3.5 text-xs text-amber-900">
-          <div className="font-bold flex items-center gap-1.5 text-amber-800 mb-1">
-            <span>⚠️ แจ้งเตือนแผน Tuya IoT Core (1+6 เดือน):</span>
+        <div className={`mt-4 border rounded-xl p-3.5 text-xs ${phaseDaysLeft <= 1 || totalDaysLeft <= 1 ? 'bg-rose-50 border-rose-300 text-rose-900' : 'bg-amber-50 border-amber-200 text-amber-900'}`}>
+          <div className={`font-bold flex items-center gap-1.5 mb-1 ${phaseDaysLeft <= 1 || totalDaysLeft <= 1 ? 'text-rose-800' : 'text-amber-800'}`}>
+            <span>{phaseDaysLeft <= 1 || totalDaysLeft <= 1 ? '🚨 เตือนด่วนแผน Tuya IoT Core (1+6 เดือน):' : '⚠️ แจ้งเตือนแผน Tuya IoT Core (1+6 เดือน):'}</span>
             {totalDaysLeft <= 14 ? (
               <span className="bg-rose-100 text-rose-700 px-2 py-0.5 rounded font-black">ใกล้ครบกำหนด 7 เดือน (เหลือ {totalDaysLeft} วัน)</span>
             ) : phaseDaysLeft <= 7 ? (
@@ -202,9 +335,10 @@ export default function TuyaQuotaWidget() {
               <span className="bg-amber-200 text-amber-900 px-2 py-0.5 rounded font-black">โควตาเดือนนี้ใช้ไป {quotaPercent.toFixed(0)}%</span>
             )}
           </div>
-          <p className="text-amber-700 leading-relaxed">
+          <p className={`${phaseDaysLeft <= 1 || totalDaysLeft <= 1 ? 'text-rose-700' : 'text-amber-700'} leading-relaxed`}>
+            • แนะนำใส่คีย์สำรอง (บัญชีใหม่ที่ผูกแอป Smart Life แล้ว) เตรียมไว้ใน <strong>บัญชีที่ 3</strong> เพื่อที่หากคีย์หลักหมดอายุ ระบบจะสลับไปใช้คีย์สำรองให้อัตโนมัติทันทีโดยกราฟไฟไม่ขาดช่วง<br />
             • หากอยู่ช่วงเดือนที่ 1: กดขอต่ออายุ 6 เดือน (Extend Trial Period) ในหน้า Tuya IoT Platform → Cloud → Cloud Services<br />
-            • หากครบ 7 เดือนแล้ว: สมัครบัญชี Tuya Developer ใหม่ → สร้าง Cloud Project (Singapore) → ใช้แอป Smart Life เดิมบนมือถือสแกน QR Code ผูกเข้ากับโปรเจกต์ใหม่ (ไม่ต้องถอดหรือรีเซ็ตตัววัดไฟ Device ID เดิมใช้ต่อได้ทันที) แล้วนำ Access ID / Secret ใหม่มาใส่ในหน้าตั้งค่า
+            • หากครบ 7 เดือนแล้ว: สมัครบัญชี Tuya Developer ใหม่ → สร้าง Cloud Project (Singapore) → ใช้แอป Smart Life เดิมบนมือถือสแกน QR Code ผูกเข้ากับโปรเจกต์ใหม่ (ไม่ต้องถอดหรือรีเซ็ตตัววัดไฟ Device ID เดิมใช้ต่อได้ทันที) แล้วนำ Access ID / Secret ใหม่มาใส่ในหน้าตั้งค่า และอย่าลืมปรับวันที่เริ่มคีย์ด้านบนให้ตรงกับวันเปิดบัญชีใหม่
           </p>
         </div>
       )}

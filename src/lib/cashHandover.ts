@@ -207,14 +207,16 @@ export async function fetchShiftBusinessDates(
   return out;
 }
 
-/** ยอดเงินสดในลิ้นชักของกะตามระบบ */
+/** ยอดเงินสดในลิ้นชักของกะตามระบบ (คำนวณตรงกับข้อ 5–10 ของรายงานการเงิน 100%) */
 export type ShiftDrawer = {
   initialCash: number;
-  cashIn: number; // รับเงินสด (รวมมัดจำกุญแจที่จ่ายสด)
-  expenses: number; // ค่าใช้จ่ายเงินสด
-  refunds: number; // คืนเงินสด (คืนมัดจำกุญแจ / คืนเงินทอน)
+  cashIn: number; // รับเงินสดทั้งหมดในกะ (รวมมัดจำกุญแจที่จ่ายสด)
+  keyDepositPlaced: number; // มัดจำกุญแจที่เก็บเพิ่มในกะนี้ (ต้องกันแยกเข้าซองมัดจำกุญแจ)
+  keyDepositRefunded: number; // มัดจำกุญแจที่คืนลูกค้าเก่าในกะนี้ (หยิบจากซองมัดจำแยกต่างหาก ไม่หักจากค่าห้องกะนี้)
+  expenses: number; // ค่าใช้จ่ายเงินสดในกะ
+  refunds: number; // คืนเงินสด/เงินทอนค่าห้อง (ไม่รวมคืนมัดจำกุญแจ)
   handedOut: number; // ยอดที่ส่งเงินไปแล้วในกะนี้ (ติดลบ = ผู้จัดการเติมเงินเข้า)
-  drawer: number; // เงินสดที่ควรมีในลิ้นชักตอนนี้
+  drawer: number; // เงินสดรับสุทธิในเก๊ะตามระบบที่ต้องส่งผู้จัดการ (= initial + cashIn - keyDepositPlaced - refunds - expenses - handedOut)
 };
 
 export function computeDrawerFromRows(
@@ -223,6 +225,8 @@ export function computeDrawerFromRows(
   handedOut: number
 ): ShiftDrawer {
   let cashIn = 0;
+  let keyDepositPlaced = 0;
+  let keyDepositRefunded = 0;
   let expenses = 0;
   let refunds = 0;
   ledgers.forEach((txn) => {
@@ -231,24 +235,35 @@ export function computeDrawerFromRows(
     const amt = Number(txn.amount || 0);
     if (txn.transaction_type === "payment" && cat === "cash" && amt < 0) {
       cashIn += Math.abs(amt);
-    } else if (txn.transaction_type === "expense") {
-      expenses += Math.abs(amt);
     } else if (
       txn.transaction_type === "deposit" &&
-      amt < 0 &&
-      (cat.includes("คืนมัดจำ") || cat.includes("คืนเงินทอน"))
+      amt > 0 &&
+      (cat.includes("ค่ามัดจำกุญแจ") || cat === "key_deposit")
     ) {
-      refunds += Math.abs(amt);
+      keyDepositPlaced += amt;
+    } else if (txn.transaction_type === "expense") {
+      expenses += Math.abs(amt);
+    } else if (txn.transaction_type === "deposit" && amt < 0) {
+      if (cat.includes("คืนเงินทอน")) {
+        refunds += Math.abs(amt);
+      } else if (cat.includes("คืนมัดจำ")) {
+        keyDepositRefunded += Math.abs(amt);
+      }
     }
   });
   const initial = Number(initialCash || 0);
+  // สูตรเดียวกับรายงานการเงิน (ข้อ 5 -> ข้อ 10):
+  // เงินสดรับสุทธิในกะ = รับเงินสดทั้งหมด - มัดจำกุญแจที่เก็บในกะนี้ - คืนเงินทอนสด
+  // เงินสดในเก๊ะตามระบบ = ยกมาต้นกะ + เงินสดรับสุทธิในกะ - ค่าใช้จ่ายในกะ - ส่งเงินระหว่างกะแล้ว
   return {
     initialCash: initial,
     cashIn,
+    keyDepositPlaced,
+    keyDepositRefunded,
     expenses,
     refunds,
     handedOut,
-    drawer: initial + cashIn - expenses - refunds - handedOut,
+    drawer: initial + cashIn - keyDepositPlaced - refunds - expenses - handedOut,
   };
 }
 

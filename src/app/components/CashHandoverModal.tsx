@@ -48,7 +48,7 @@ export default function CashHandoverModal({ onClose }: { onClose: () => void }) 
       setDrawer(d);
       setReserve(keyDep.total);
       setReserveRooms(keyDep.rooms);
-      const diff = (d?.drawer || 0) - keyDep.total;
+      const diff = d?.drawer || 0;
       if (diff < 0) {
         setMethod("topup");
         setFixedAmount(Math.abs(diff));
@@ -60,7 +60,7 @@ export default function CashHandoverModal({ onClose }: { onClose: () => void }) 
   if (!activeShift) return null;
 
   const drawerCash = drawer?.drawer || 0;
-  const allExceptReserve = drawerCash - reserve;
+  const allExceptReserve = drawerCash;
   const amount =
     method === "all_except_reserve"
       ? allExceptReserve
@@ -69,7 +69,7 @@ export default function CashHandoverModal({ onClose }: { onClose: () => void }) 
       : Math.abs(Number(fixedAmount || 0));
   const isNegative = amount < 0;
   const leftInDrawer = drawerCash - amount;
-  const leftAsChange = leftInDrawer - reserve;
+  const leftAsChange = leftInDrawer;
 
   const staffLabel = isNegative
     ? `ลายเซ็นพนักงานผู้รับเงินเข้าลิ้นชัก (${operatorName || activeShift.staff_name})`
@@ -170,11 +170,17 @@ export default function CashHandoverModal({ onClose }: { onClose: () => void }) 
                 <span className="font-bold">{fmt(drawer?.initialCash || 0)}</span>
               </div>
               <div className="flex justify-between text-emerald-700">
-                <span>+ รับเงินสด</span>
+                <span>+ รับเงินสดรวมในกะ</span>
                 <span className="font-bold">+{fmt(drawer?.cashIn || 0)}</span>
               </div>
+              {(drawer?.keyDepositPlaced || 0) > 0 && (
+                <div className="flex justify-between text-amber-800 font-bold">
+                  <span>- หักมัดจำกุญแจเข้าซอง (กะนี้)</span>
+                  <span>-{fmt(drawer?.keyDepositPlaced || 0)}</span>
+                </div>
+              )}
               <div className="flex justify-between text-rose-600">
-                <span>- รายจ่าย / คืนเงินสด</span>
+                <span>- ค่าใช้จ่าย / คืนเงินทอนสด</span>
                 <span className="font-bold">-{fmt((drawer?.expenses || 0) + (drawer?.refunds || 0))}</span>
               </div>
               {(drawer?.handedOut || 0) !== 0 && (
@@ -188,12 +194,12 @@ export default function CashHandoverModal({ onClose }: { onClose: () => void }) 
                 </div>
               )}
               <div className="flex justify-between font-black text-slate-900 text-sm pt-1 border-t border-slate-200">
-                <span>= เงินสดในลิ้นชักขณะนี้</span>
+                <span>= เงินสดในเก๊ะที่พร้อมส่ง (ตรงกับรายงานการเงิน)</span>
                 <span>{fmt(drawerCash)}</span>
               </div>
               <div className="flex justify-between items-center text-amber-800 font-bold">
                 <span className="flex items-center gap-1.5">
-                  🔑 มัดจำกุญแจ ({reserveRooms.length} ห้อง)
+                  🔑 ซองมัดจำกุญแจแยกต่างหาก ({reserveRooms.length} ห้อง)
                   <button
                     type="button"
                     onClick={() => setShowRooms((p) => !p)}

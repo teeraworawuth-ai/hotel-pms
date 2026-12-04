@@ -1621,7 +1621,7 @@ export default function DailyReport({
             .reduce((sum, r) => sum + r.amount, 0);
         };
         const locLiveRequiredTotal = locOpenShifts.reduce(
-          (s, sh) => s + ((drawers[sh.id]?.drawer || 0) - getReserveForShift(sh)),
+          (s, sh) => s + (drawers[sh.id]?.drawer || 0),
           0
         );
 
@@ -3139,9 +3139,13 @@ export default function DailyReport({
         const updatedHandover: CashHandover = {
           ...t.closeHandoverObj,
           drawer_cash: newSysDrawer,
-          required_amount: newCloseSent,
+          required_amount: newSysDrawer,
           actual_amount: newCloseSent,
           carried_to_next_shift: newCarriedOut,
+          note:
+            newCloseSent !== 0 && String(t.closeHandoverObj.note || "").includes("ยังไม่เติมมัดจำที่ขาด")
+              ? `อัปเดตยอดส่งเงินจากรายงานการเงินโดย ${editorName}`
+              : t.closeHandoverObj.note,
         };
         await saveHandover(updatedHandover);
       } else if (sh.status === "closed") {

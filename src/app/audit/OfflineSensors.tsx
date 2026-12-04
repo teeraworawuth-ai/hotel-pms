@@ -4,12 +4,30 @@ import { useEffect, useState } from "react";
 import { supabase } from "@/lib/supabase";
 import EnergyGraph from "@/app/components/EnergyGraph";
 
-export default function OfflineSensors({ dateOffset = 0 }: { dateOffset?: number }) {
+export default function OfflineSensors({
+  dateOffset = 0,
+  tuyaSyncStatus: externalSyncStatus,
+}: {
+  dateOffset?: number;
+  tuyaSyncStatus?: any;
+}) {
   const [data, setData] = useState<any[]>([]);
+  const [internalSyncStatus, setInternalSyncStatus] = useState<any>(null);
   const [loading, setLoading] = useState(true);
+
+  const effectiveSyncStatus = externalSyncStatus !== undefined ? externalSyncStatus : internalSyncStatus;
 
   const fetchData = async () => {
     setLoading(true);
+    if (externalSyncStatus === undefined) {
+      const { data: statusRow } = await supabase
+        .from("system_settings")
+        .select("value")
+        .eq("key", "tuya_sync_status")
+        .maybeSingle();
+      if (statusRow?.value) setInternalSyncStatus(statusRow.value);
+    }
+
     const { data: rooms } = await supabase
       .from("rooms")
       .select("id, room_no, location, last_active_at, tuya_device_id, sort_order")
@@ -103,24 +121,34 @@ export default function OfflineSensors({ dateOffset = 0 }: { dateOffset?: number
     </div>
   );
 
+  const isApiDown = dateOffset === 0 && Boolean(effectiveSyncStatus && !effectiveSyncStatus.ok);
+
   return (
-    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
-      {data.map(room => (
-        <div key={room.id} className="bg-white rounded-2xl shadow-sm border-slate-200 overflow-hidden flex flex-col h-full border">
-          <div className="bg-slate-100 px-4 py-3 border-b border-slate-200 flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <span className="text-lg font-black text-slate-800">{room.room_no}</span>
-              {room.location && <span className="bg-slate-200 text-slate-600 px-2 py-0.5 rounded text-[10px] font-bold">{room.location}</span>}
-            </div>
-            <div className="bg-red-50 text-red-600 px-2 py-1 rounded text-xs font-bold border border-red-200">
-              พบปัญหาการเชื่อมต่อ
-            </div>
-          </div>
-          <div className="p-4 flex-1">
-            <EnergyGraph roomId={room.id} dateOffset={dateOffset} />
-          </div>
+    <div className="space-y-4">
+      {isApiDown && (
+        <div className="bg-amber-50 border border-amber-300 rounded-xl p-4 text-xs text-amber-900">
+          <strong>⚠️ ข้อมูลที่ขาดหายด้านล่างอาจไม่ได้เกิดจากตัววัดไฟหรือ Wi-Fi ในห้องพักหลุด</strong> — ขณะนี้ Tuya Cloud API ขัดข้อง
+          {effectiveSyncStatus?.error_code ? ` (Code ${effectiveSyncStatus.error_code}: ${effectiveSyncStatus.error_msg || ""})` : ""} ทำให้ระบบดึงบันทึกไฟฟ้าไม่ได้ชั่วคราว กรุณาตรวจสอบคีย์ที่ <strong>ตั้งค่า → ตั้งค่าคีย์ Tuya</strong> ก่อนตรวจสอบอุปกรณ์จริง
         </div>
-      ))}
+      )}
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
+        {data.map(room => (
+          <div key={room.id} className="bg-white rounded-2xl shadow-sm border-slate-200 overflow-hidden flex flex-col h-full border">
+            <div className="bg-slate-100 px-4 py-3 border-b border-slate-200 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <span className="text-lg font-black text-slate-800">{room.room_no}</span>
+                {room.location && <span className="bg-slate-200 text-slate-600 px-2 py-0.5 rounded text-[10px] font-bold">{room.location}</span>}
+              </div>
+              <div className={`${isApiDown ? "bg-amber-50 text-amber-700 border-amber-200" : "bg-red-50 text-red-600 border-red-200"} px-2 py-1 rounded text-xs font-bold border`}>
+                {isApiDown ? "API ขัดข้อง" : "พบปัญหาการเชื่อมต่อ"}
+              </div>
+            </div>
+            <div className="p-4 flex-1">
+              <EnergyGraph roomId={room.id} dateOffset={dateOffset} />
+            </div>
+          </div>
+        ))}
+      </div>
     </div>
   );
 }

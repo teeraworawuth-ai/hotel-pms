@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useState } from "react";
 import { supabase } from "@/lib/supabase";
 import EnergyGraph from "@/app/components/EnergyGraph";
@@ -17,11 +18,36 @@ type Room = {
   sort_order: number;
 };
 
+export type TuyaSyncStatus = {
+  ok: boolean;
+  checked_at?: string;
+  last_success_at?: string | null;
+  error_code?: string | number | null;
+  error_msg?: string | null;
+  is_permission_error?: boolean;
+  processed_devices?: number;
+  failed_count?: number;
+  active_key_indices?: number[];
+  auto_switched_from_keys?: number[];
+};
+
+export type DeviceOnlineMap = Record<string, { online: boolean; checked_at: string }>;
+
+const formatThaiTime = (iso?: string | null) => {
+  if (!iso) return "ไม่พบประวัติ";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "ไม่พบประวัติ";
+  return d.toLocaleString("th-TH", { day: "numeric", month: "short", year: "2-digit", hour: "2-digit", minute: "2-digit" }) + " น.";
+};
+
 export default function EnergyPage() {
   const [activeTab, setActiveTab] = useState<"active" | "offline" | "summary">("active");
   const [rooms, setRooms] = useState<Room[]>([]);
   const [usedRoomIds, setUsedRoomIds] = useState<Set<string>>(new Set());
   const [roomUsage, setRoomUsage] = useState<Record<string, { kwh: number, cost: number }>>({});
+  const [tuyaSyncStatus, setTuyaSyncStatus] = useState<TuyaSyncStatus | null>(null);
+  const [tuyaDeviceOnlineMap, setTuyaDeviceOnlineMap] = useState<DeviceOnlineMap>({});
+  const [syncingNow, setSyncingNow] = useState(false);
   const [loading, setLoading] = useState(true);
   const [dateOffset, setDateOffset] = useState<number>(0);
 
@@ -53,16 +79,32 @@ export default function EnergyPage() {
     }
   }, [dateOffset]);
 
+  const handleForceSync = async () => {
+    setSyncingNow(true);
+    try {
+      await fetch("/api/cron/tuya-sync?force=1");
+      await fetchIoTData();
+    } catch (e) {
+      console.error("Manual Tuya sync failed", e);
+    } finally {
+      setSyncingNow(false);
+    }
+  };
+
   async function fetchIoTData() {
     setLoading(true);
     
     const { data: settingsData } = await supabase
       .from("system_settings")
       .select("key, value")
-      .in("key", ["locations_order", "energy_unit_cost"]);
+      .in("key", ["locations_order", "energy_unit_cost", "tuya_sync_status", "tuya_device_online_map"]);
 
     const locOrderStr = settingsData?.find(s => s.key === "locations_order")?.value as string[] | undefined;
     const unitCost = Number(settingsData?.find(s => s.key === "energy_unit_cost")?.value) || 5;
+    const syncStatusVal = settingsData?.find(s => s.key === "tuya_sync_status")?.value as TuyaSyncStatus | undefined;
+    const onlineMapVal = settingsData?.find(s => s.key === "tuya_device_online_map")?.value as DeviceOnlineMap | undefined;
+    if (syncStatusVal) setTuyaSyncStatus(syncStatusVal);
+    if (onlineMapVal && typeof onlineMapVal === "object") setTuyaDeviceOnlineMap(onlineMapVal);
 
     const { data: roomsData, error } = await supabase
       .from("rooms")
@@ -139,10 +181,15 @@ export default function EnergyPage() {
     setLoading(false);
   }
 
-  const isOnline = (lastActive: string | null) => {
+  const isOnline = (room: Room) => {
     if (dateOffset !== 0) return true;
-    if (!lastActive) return false;
-    const diff = new Date().getTime() - new Date(lastActive).getTime();
+    const mapped = tuyaDeviceOnlineMap[room.id];
+    if (mapped && mapped.checked_at) {
+      const age = Date.now() - new Date(mapped.checked_at).getTime();
+      if (age < 20 * 60 * 1000) return Boolean(mapped.online);
+    }
+    if (!room.last_active_at) return false;
+    const diff = new Date().getTime() - new Date(room.last_active_at).getTime();
     return diff < 15 * 60 * 1000;
   };
 
@@ -183,6 +230,51 @@ export default function EnergyPage() {
         </div>
       </header>
 
+      {/* Tuya Cloud API Status Banners */}
+      {tuyaSyncStatus && !tuyaSyncStatus.ok && (
+        <div className="bg-rose-50 border-2 border-rose-300 rounded-2xl p-4 shadow-sm flex flex-col md:flex-row justify-between items-start md:items-center gap-3">
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2 font-black text-rose-800 text-sm">
+              <span>🚨 ระบบเชื่อมต่อ Tuya Cloud API ขัดข้อง — ไม่สามารถดึงข้อมูลไฟได้ชั่วคราว</span>
+              {tuyaSyncStatus.error_code && (
+                <span className="bg-rose-600 text-white text-xs px-2 py-0.5 rounded font-mono">
+                  Code {tuyaSyncStatus.error_code}: {tuyaSyncStatus.error_msg || "API Error"}
+                </span>
+              )}
+            </div>
+            <p className="text-xs text-rose-700 leading-relaxed">
+              ซิงค์ข้อมูลล่าสุดเมื่อ <strong>{formatThaiTime(tuyaSyncStatus.last_success_at)}</strong> • สาเหตุเกิดจาก<strong>สิทธิ์คีย์ Tuya Cloud หมดอายุ/ถูกปฏิเสธ</strong> (ไม่ใช่ปัญหา Wi-Fi หรือตัววัดไฟในห้องพัก) กรุณาต่ออายุ IoT Core Trial หรือเปลี่ยนคีย์ใหม่ในหน้าตั้งค่า
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              onClick={handleForceSync}
+              disabled={syncingNow}
+              className="px-3 py-2 rounded-lg text-xs font-bold bg-white border border-rose-300 text-rose-700 hover:bg-rose-100 disabled:opacity-50"
+            >
+              {syncingNow ? "กำลังทดสอบ..." : "🔄 ลองซิงค์ใหม่"}
+            </button>
+            <Link
+              href="/settings?tab=tuya"
+              className="px-3.5 py-2 rounded-lg text-xs font-bold bg-rose-600 text-white hover:bg-rose-700"
+            >
+              ⚙️ ไปตั้งค่าคีย์ Tuya
+            </Link>
+          </div>
+        </div>
+      )}
+
+      {tuyaSyncStatus && tuyaSyncStatus.ok && (tuyaSyncStatus.auto_switched_from_keys?.length || 0) > 0 && (
+        <div className="bg-amber-50 border border-amber-300 rounded-xl p-3.5 text-xs text-amber-900 flex flex-wrap justify-between items-center gap-2">
+          <div>
+            <strong>⚡ สลับไปใช้คีย์สำรองอัตโนมัติ:</strong> บัญชี Tuya ที่ {tuyaSyncStatus.auto_switched_from_keys?.join(", ")} ขัดข้อง ระบบจึงสลับไปใช้บัญชีที่ {tuyaSyncStatus.active_key_indices?.join(", ")} แทนให้แล้ว
+          </div>
+          <Link href="/settings?tab=tuya" className="font-bold underline text-amber-800 hover:text-amber-950">
+            ตรวจสอบคีย์ Tuya →
+          </Link>
+        </div>
+      )}
+
       {/* Tabs */}
       <div className="flex bg-white rounded-xl shadow-sm border border-slate-200 p-1 overflow-x-auto gap-1">
         <button
@@ -206,9 +298,14 @@ export default function EnergyPage() {
       </div>
 
       {activeTab === "summary" ? (
-        <DeviceSummary rooms={rooms} dateOffset={dateOffset} />
+        <DeviceSummary
+          rooms={rooms}
+          dateOffset={dateOffset}
+          tuyaSyncStatus={tuyaSyncStatus}
+          tuyaDeviceOnlineMap={tuyaDeviceOnlineMap}
+        />
       ) : activeTab === "offline" ? (
-        <OfflineSensors dateOffset={dateOffset} />
+        <OfflineSensors dateOffset={dateOffset} tuyaSyncStatus={tuyaSyncStatus} />
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
           {loading && rooms.length === 0 ? (
@@ -217,9 +314,31 @@ export default function EnergyPage() {
             <div className="col-span-full text-center py-10 bg-white rounded-xl shadow-sm border border-slate-100 text-slate-500">
               ยังไม่มีห้องพักใดติดตั้งระบบ IoT
             </div>
+          ) : usedRoomIds.size === 0 ? (
+            <div className="col-span-full text-center py-14 px-6 bg-white rounded-2xl shadow-sm border border-slate-200 flex flex-col items-center justify-center">
+              <div className="text-4xl mb-3">{dateOffset === 0 && tuyaSyncStatus && !tuyaSyncStatus.ok ? "🔌" : "⚡"}</div>
+              <h3 className="text-lg font-bold text-slate-800">
+                {dateOffset === 0 && tuyaSyncStatus && !tuyaSyncStatus.ok
+                  ? "ยังไม่มีข้อมูลการใช้ไฟฟ้าวันนี้ เนื่องจาก Tuya Cloud API ขัดข้อง"
+                  : "ไม่พบห้องพักที่มีการใช้ไฟฟ้าต่อเนื่องในวันที่เลือก"}
+              </h3>
+              <p className="text-sm text-slate-500 mt-1 max-w-xl">
+                {dateOffset === 0 && tuyaSyncStatus && !tuyaSyncStatus.ok
+                  ? `ระบบไม่สามารถดึงค่าไฟจาก Tuya Cloud ได้ตั้งแต่ ${formatThaiTime(tuyaSyncStatus.last_success_at)} (Code ${tuyaSyncStatus.error_code ?? "Error"}: ${tuyaSyncStatus.error_msg ?? ""}) กรุณาตรวจสอบคีย์ในหน้าตั้งค่า หรือเลือกดูข้อมูลย้อนหลังในช่องวันที่ด้านบน`
+                  : "หากต้องการตรวจสอบสถานะอุปกรณ์ทั้งหมด ให้กดที่แท็บ '📊 เช็คสถานะ' หรือเลือกดูวันที่ย้อนหลัง"}
+              </p>
+              {dateOffset === 0 && tuyaSyncStatus && !tuyaSyncStatus.ok && (
+                <Link
+                  href="/settings?tab=tuya"
+                  className="mt-4 px-4 py-2 rounded-lg text-sm font-bold bg-rose-600 text-white hover:bg-rose-700"
+                >
+                  ⚙️ ไปหน้าตั้งค่าคีย์ Tuya
+                </Link>
+              )}
+            </div>
           ) : (
             rooms.map((room) => {
-              const online = isOnline(room.last_active_at);
+              const online = isOnline(room);
               const wattage = room.latest_wattage || 0;
               const isAcOn = online && wattage > 100;
 

@@ -70,6 +70,8 @@ export default function SettingsPage() {
   const [roomOptionsMap, setRoomOptionsMap] = useState<Record<string, string>>({});
   const [roomMainTypesMap, setRoomMainTypesMap] = useState<Record<string, PrimaryRoomType>>({});
   const [formMainType, setFormMainType] = useState<PrimaryRoomType>('เตียงเดี่ยว');
+  const [tuyaSyncStatus, setTuyaSyncStatus] = useState<{ ok: boolean; error_code?: string | number | null; error_msg?: string | null } | null>(null);
+  const [tuyaDeviceOnlineMap, setTuyaDeviceOnlineMap] = useState<Record<string, { online: boolean; checked_at: string }>>({});
   const availableIcons = AVAILABLE_ICONS;
 
   // Form State
@@ -105,7 +107,7 @@ export default function SettingsPage() {
     const { data: allSettings } = await supabase
       .from("system_settings")
       .select("key, value")
-      .in("key", ["locations_order", "room_types", "room_options", "room_icons_map", "room_options_map", "room_main_types"]);
+      .in("key", ["locations_order", "room_types", "room_options", "room_icons_map", "room_options_map", "room_main_types", "tuya_sync_status", "tuya_device_online_map"]);
       
     let settingsData = null;
     let loadedRoomTypes: string[] = [];
@@ -132,6 +134,16 @@ export default function SettingsPage() {
       const rMainTypes = allSettings.find(s => s.key === "room_main_types")?.value;
       if (rMainTypes && typeof rMainTypes === "object") {
         loadedMainTypes = { ...rMainTypes };
+      }
+
+      const syncStatusVal = allSettings.find(s => s.key === "tuya_sync_status")?.value;
+      if (syncStatusVal && typeof syncStatusVal === "object") {
+        setTuyaSyncStatus(syncStatusVal);
+      }
+
+      const onlineMapVal = allSettings.find(s => s.key === "tuya_device_online_map")?.value;
+      if (onlineMapVal && typeof onlineMapVal === "object") {
+        setTuyaDeviceOnlineMap(onlineMapVal);
       }
     }
       
@@ -467,6 +479,23 @@ export default function SettingsPage() {
         </a>
       </div>
 
+      {/* Tuya API Error Banner on Rooms Tab */}
+      {tuyaSyncStatus && !tuyaSyncStatus.ok && (
+        <div className="bg-rose-50 border border-rose-300 rounded-xl p-3.5 text-xs text-rose-900 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <strong>🚨 Tuya Cloud API ขัดข้อง</strong>
+            {tuyaSyncStatus.error_code ? ` (Code ${tuyaSyncStatus.error_code}: ${tuyaSyncStatus.error_msg || ""})` : ""} — จึงแสดงสถานะ IoT เป็น &quot;API ขัดข้อง&quot; แทนการแจ้งออฟไลน์เท็จ
+          </div>
+          <button
+            type="button"
+            onClick={() => setActiveTab('tuya')}
+            className="bg-rose-600 text-white px-3 py-1.5 rounded-lg font-bold hover:bg-rose-700"
+          >
+            ⚙️ ไปตั้งค่าคีย์ Tuya
+          </button>
+        </div>
+      )}
+
       {/* Location Filter Tabs */}
       {locations.length > 1 && (
         <div className="flex gap-2 overflow-x-auto pb-2 hide-scrollbar">
@@ -542,11 +571,21 @@ export default function SettingsPage() {
                   <span className="text-slate-500">สถานะ IoT</span>
                   {room.tuya_device_id ? (
                     (() => {
+                      if (tuyaSyncStatus && !tuyaSyncStatus.ok) {
+                        return (
+                          <span className="text-xs font-bold text-amber-600 flex items-center gap-1" title={`Tuya API Error: ${tuyaSyncStatus.error_code ?? ""} ${tuyaSyncStatus.error_msg ?? ""}`}>
+                            <span className="w-1.5 h-1.5 rounded-full bg-amber-500"></span>API ขัดข้อง
+                          </span>
+                        );
+                      }
+                      const mapped = tuyaDeviceOnlineMap[room.id];
                       let isOnline = false;
-                      if (room.last_active_at) {
+                      if (mapped && mapped.checked_at && Date.now() - new Date(mapped.checked_at).getTime() <= 20 * 60 * 1000) {
+                        isOnline = Boolean(mapped.online);
+                      } else if (room.last_active_at) {
                         const lastActive = new Date(room.last_active_at).getTime();
                         const now = new Date().getTime();
-                        if (now - lastActive <= 300000) isOnline = true;
+                        if (now - lastActive <= 15 * 60 * 1000) isOnline = true;
                       }
                       return isOnline ? (
                         <span className="text-xs font-bold text-emerald-600 flex items-center gap-1">
