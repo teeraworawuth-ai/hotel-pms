@@ -8,6 +8,7 @@ import PosSettings from "@/app/components/PosSettings";
 import TuyaApiSettings from "@/app/components/TuyaApiSettings";
 import RatePlanSettings from "@/app/components/RatePlanSettings";
 import EarlyCheckinSettings from "@/app/components/EarlyCheckinSettings";
+import LateCheckoutSettings from "@/app/components/LateCheckoutSettings";
 import { PrimaryRoomType, inferPrimaryRoomType } from "@/lib/earlyCheckin";
 import { logActivity } from "@/lib/activityLog";
 
@@ -93,7 +94,9 @@ export default function SettingsPage() {
     if (typeof window !== "undefined") {
       const params = new URLSearchParams(window.location.search);
       const tabParam = params.get("tab");
-      if (tabParam === "rooms" || tabParam === "pos" || tabParam === "tuya" || tabParam === "rate-plans" || tabParam === "extras" || tabParam === "staff" || tabParam === "early-checkin") {
+      if (tabParam === "extra-services") {
+        setActiveTab("early-checkin");
+      } else if (tabParam === "rooms" || tabParam === "pos" || tabParam === "tuya" || tabParam === "rate-plans" || tabParam === "extras" || tabParam === "staff" || tabParam === "early-checkin") {
         setActiveTab(tabParam as any);
       }
     }
@@ -414,7 +417,7 @@ export default function SettingsPage() {
                 onClick={() => setActiveTab('early-checkin')} 
                 className={`whitespace-nowrap px-6 py-2.5 rounded-lg font-bold text-sm transition-all ${activeTab === 'early-checkin' ? 'bg-white text-blue-600 shadow-sm' : 'text-slate-500 hover:text-slate-800'}`}
               >
-                ⏱️ คิดค่า Early Check-in
+                ⚙️ ตั้งค่าบริการเสริมอื่นๆ
               </button>
               <button 
                 onClick={() => setActiveTab('pos')} 
@@ -448,7 +451,11 @@ export default function SettingsPage() {
       ) : activeTab === 'rate-plans' ? (
         <RatePlanSettings />
       ) : activeTab === 'early-checkin' ? (
-        <EarlyCheckinSettings />
+        <div className="space-y-8">
+          <EarlyCheckinSettings />
+          <hr className="border-slate-200" />
+          <LateCheckoutSettings />
+        </div>
       ) : activeTab === 'staff' ? (
         <StaffSettings />
       ) : (

@@ -21,6 +21,15 @@ import {
   calculateEarlyCheckinFee,
   inferPrimaryRoomType,
 } from "@/lib/earlyCheckin";
+import {
+  LateCheckoutRates,
+  LateCheckoutEvaluation,
+  DEFAULT_LATE_CHECKOUT_RATES,
+  OVERNIGHT_FORCE_EXTEND_MINUTES,
+  SHORT_STAY_MANDATORY_CHECKOUT_MINUTES,
+  evaluateLateCheckout,
+  mergeLateCheckoutRates,
+} from "@/lib/lateCheckout";
 
 
 export type RatePlan = {
@@ -175,6 +184,8 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
     const [yieldRules, setYieldRules] = useState<any>(null);
     const [availablePercent, setAvailablePercent] = useState(100);
     const [earlyCheckinRates, setEarlyCheckinRates] = useState<EarlyCheckinRates>(DEFAULT_EARLY_CHECKIN_RATES);
+    const [lateCheckoutRates, setLateCheckoutRates] = useState<LateCheckoutRates>(DEFAULT_LATE_CHECKOUT_RATES);
+    const [lateRatesReady, setLateRatesReady] = useState(false);
     const [roomMainTypesMap, setRoomMainTypesMap] = useState<Record<string, PrimaryRoomType>>({});
 
     useEffect(() => {
@@ -183,12 +194,13 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
         const { data: plans } = await supabase.from('rate_plans').select('id, name').order('created_at', { ascending: true });
         if (plans) setRatePlans(plans);
 
-        // 2. Fetch Global Yield Rules, Bank Accounts, Short-Stay Temp Prices, Early Check-in Rates & Room Main Types
-        const [rulesRes, bankRes, tempPricesRes, earlyRatesRes, mainTypesRes] = await Promise.all([
+        // 2. Fetch Global Yield Rules, Bank Accounts, Short-Stay Temp Prices, Early/Late Rates & Room Main Types
+        const [rulesRes, bankRes, tempPricesRes, earlyRatesRes, lateRatesRes, mainTypesRes] = await Promise.all([
           supabase.from('system_settings').select('value').eq('key', 'yield_management_rules').maybeSingle(),
           supabase.from('system_settings').select('value').eq('key', 'bank_accounts').maybeSingle(),
           supabase.from('system_settings').select('value').eq('key', 'rate_plan_temp_prices').maybeSingle(),
           supabase.from('system_settings').select('value').eq('key', 'early_checkin_rates').maybeSingle(),
+          supabase.from('system_settings').select('value').eq('key', 'late_checkout_rates').maybeSingle(),
           supabase.from('system_settings').select('value').eq('key', 'room_main_types').maybeSingle(),
         ]);
         if (rulesRes.data && rulesRes.data.value) setYieldRules(rulesRes.data.value);
@@ -202,9 +214,13 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
         if (earlyRatesRes.data && earlyRatesRes.data.value) {
           setEarlyCheckinRates({ ...DEFAULT_EARLY_CHECKIN_RATES, ...earlyRatesRes.data.value });
         }
+        if (lateRatesRes.data && lateRatesRes.data.value) {
+          setLateCheckoutRates(mergeLateCheckoutRates(lateRatesRes.data.value));
+        }
         if (mainTypesRes.data && mainTypesRes.data.value) {
           setRoomMainTypesMap(mainTypesRes.data.value as Record<string, PrimaryRoomType>);
         }
+        setLateRatesReady(true);
 
         // 3. Fetch Occupancy
         const { data: rooms } = await supabase.from('rooms').select('status');
@@ -1294,30 +1310,76 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
 
   const [currentLateFee, setCurrentLateFee] = useState<number>(0);
   const [lateCheckoutApplied, setLateCheckoutApplied] = useState(false);
+  const [lateCheckoutEval, setLateCheckoutEval] = useState<LateCheckoutEvaluation | null>(null);
+  const [sameDayConflictBooking, setSameDayConflictBooking] = useState<{
+    id: string;
+    guest_name: string | null;
+    guest_phone: string | null;
+    check_in_time: string;
+    check_out_time: string;
+  } | null>(null);
   const lateFeeLockRef = useRef(false);
 
   useEffect(() => {
     async function checkAndApplyLateFee() {
-      if (room.status !== 'occupied' || !room.check_out_time || !room.booking_id || !activeShift) return;
+      if (room.status !== 'occupied' || !room.check_out_time || !room.booking_id || !lateRatesReady) return;
       if (lateFeeLockRef.current) return;
-      
-      const coTime = new Date(room.check_out_time).getTime();
-      // ใช้เวลาจริงเสมอ ไม่ใช้ Simulated Time
-      // เพื่อป้องกัน Simulator ทำให้เกิดค่าปรับปลอม
-      const nowTime = new Date().getTime();
-      if (nowTime <= coTime) return; // Not late (real-time check)
-      
-      const overdueMinutes = (nowTime - coTime) / (1000 * 60);
 
-      // ถ้าเกิน 225 นาที (15:45) บังคับพักต่ออัตโนมัติ
-      if (overdueMinutes >= 225) {
+      const coTime = new Date(room.check_out_time).getTime();
+      const coDate = new Date(coTime);
+      const coDateStr = `${coDate.getFullYear()}-${String(coDate.getMonth() + 1).padStart(2, '0')}-${String(coDate.getDate()).padStart(2, '0')}`;
+      const nextCheckout = new Date(coTime);
+      nextCheckout.setDate(nextCheckout.getDate() + 1);
+
+      const isShortStayRoom = room.stay_type === 'short_stay';
+
+      // ตรวจว่ามีคิวจองห้องเดียวกันในวันเช็คเอาท์วันนี้หรือไม่ (เฉพาะค้างคืน)
+      let conflictBooking: {
+        id: string;
+        guest_name: string | null;
+        guest_phone: string | null;
+        check_in_time: string;
+        check_out_time: string;
+      } | null = null;
+
+      if (!isShortStayRoom) {
+        const { data: conflictRows } = await supabase
+          .from('bookings')
+          .select('id, guest_name, guest_phone, check_in_time, check_out_time')
+          .eq('room_id', room.id)
+          .eq('status', 'reserved')
+          .neq('id', room.booking_id)
+          .lt('check_in_time', nextCheckout.toISOString())
+          .gt('check_out_time', coDate.toISOString());
+
+        if (conflictRows && conflictRows.length > 0) {
+          conflictBooking = conflictRows[0];
+        }
+      }
+      setSameDayConflictBooking(conflictBooking);
+
+      // ใช้เวลาจริงเสมอ ไม่ใช้ Simulated Time เพื่อป้องกัน Simulator ทำให้เกิดค่าปรับปลอม
+      const nowTime = new Date().getTime();
+      const overdueMinutes = Math.max(0, (nowTime - coTime) / (1000 * 60));
+      const primaryType: PrimaryRoomType = roomMainTypesMap[room.id] || inferPrimaryRoomType(room.room_type);
+
+      const evalResult = evaluateLateCheckout({
+        stayType: room.stay_type,
+        overdueMinutes,
+        primaryType,
+        rates: lateCheckoutRates,
+        hasSameDayBookingConflict: Boolean(conflictBooking),
+      });
+
+      setLateCheckoutEval(evalResult);
+      setCurrentLateFee(evalResult.fee);
+
+      if (nowTime <= coTime || !activeShift) return;
+
+      // กรณีค้างคืน เกิน 15:30 น. (>= 210 นาที) และไม่มีคิวจองห้องเดียวกันวันนี้ -> บังคับพักต่อ +1 คืนอัตโนมัติ
+      if (evalResult.shouldForceExtend) {
          lateFeeLockRef.current = true;
          try {
-           const coDate = new Date(coTime);
-           const coDateStr = `${coDate.getFullYear()}-${String(coDate.getMonth() + 1).padStart(2, '0')}-${String(coDate.getDate()).padStart(2, '0')}`;
-           const newCheckout = new Date(coTime);
-           newCheckout.setDate(newCheckout.getDate() + 1);
-
            // คำนวณราคาคืนที่บังคับพักต่อตาม Smart Pricing ของวันที่ coDateStr (ถ้าไม่มีให้ใช้ price_night ปกติ)
            let addRate = Number(room.price_night || 0);
            if (room.room_type) {
@@ -1379,7 +1441,7 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
                booking_id: room.booking_id,
                transaction_type: 'revenue',
                category: existRates && existRates.length > 0 ? 'room_charge' : 'ค่าห้องพัก (บังคับพักต่อ)',
-               notes: `บังคับพักต่อ (เกิน 15:45 น. • ประจำวันที่ ${coDateStr})`,
+               notes: `บังคับพักต่อ (เกิน 15:30 น. • ประจำวันที่ ${coDateStr})`,
                amount: addRate
              });
            }
@@ -1387,9 +1449,9 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
            // 3. อัปเดตเวลาออกและราคารวม
            const nextActual = Number(room.actual_price || 0) + (alreadyHasDate ? 0 : addRate);
            if (dateOffset === 0) {
-             await supabase.from('rooms').update({ check_out_time: newCheckout.toISOString(), stay_type: 'overnight', actual_price: nextActual }).eq('id', room.id);
+             await supabase.from('rooms').update({ check_out_time: nextCheckout.toISOString(), stay_type: 'overnight', actual_price: nextActual }).eq('id', room.id);
            }
-           await supabase.from('bookings').update({ check_out_time: newCheckout.toISOString(), actual_price: nextActual }).eq('room_id', room.id).eq('id', room.booking_id);
+           await supabase.from('bookings').update({ check_out_time: nextCheckout.toISOString(), actual_price: nextActual }).eq('room_id', room.id).eq('id', room.booking_id);
            
            onUpdate();
          } finally {
@@ -1398,38 +1460,25 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
          return; 
       }
 
-      // 12:00 ถึง 13:44 (ผ่อนผันจนถึง 13:44 น.) ยังไม่มีค่าปรับ เมื่อถึง 13:45 น. ดำเนินการคิดค่าปรับทันที
-      if (overdueMinutes < 105) {
-         setCurrentLateFee(0);
-         return;
+      if (evalResult.fee <= 0) {
+        return;
       }
-      
-      let hoursLate = 1; // 13:45 - 14:44 (เริ่มคิดค่าปรับชั่วโมงแรกเมื่อถึง 13:45 น.)
-      if (overdueMinutes >= 165) hoursLate = 2; // 14:45 - 15:44 (ชั่วโมงที่ 2)
-      
-      const type = (room.room_type || '').toLowerCase();
-      let baseHour1 = 150, addHour = 100; // Single
-      if (type.includes('บ้าน')) { baseHour1 = 400; addHour = 300; }
-      else if (type.includes('คู่')) { baseHour1 = 250; addHour = 200; }
 
-      let expectedFee = 0;
-      if (hoursLate === 1) expectedFee = baseHour1;
-      else if (hoursLate >= 2) expectedFee = baseHour1 + addHour;
-
-      setCurrentLateFee(expectedFee);
-
-      // Check ledger
+      // บันทึก/อัปเดตค่าปรับออกช้าตามเรทที่ตั้งค่าไว้ (รองรับทั้งค้างคืน ช่วง 1-2, ค้างคืนติดคิวจองตรึงช่วง 2, และชั่วคราว ช่วง 1-3)
       const { data: ledgers } = await supabase
         .from('ledger_transactions')
-        .select('id, amount')
+        .select('id, amount, notes')
         .eq('booking_id', room.booking_id)
         .eq('category', 'ค่าปรับออกช้า');
         
       const currentAppliedFee = ledgers?.reduce((sum, tx) => sum + Number(tx.amount), 0) || 0;
 
-      if (currentAppliedFee !== expectedFee) {
+      if (currentAppliedFee !== evalResult.fee) {
         if (ledgers && ledgers.length > 0) {
-           await supabase.from('ledger_transactions').update({ amount: expectedFee }).eq('id', ledgers[0].id);
+           await supabase.from('ledger_transactions').update({
+             amount: evalResult.fee,
+             notes: evalResult.bandLabel,
+           }).eq('id', ledgers[0].id);
         } else {
            await supabase.from('ledger_transactions').insert({
              shift_id: activeShift.id,
@@ -1438,14 +1487,15 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
              booking_id: room.booking_id,
              transaction_type: 'revenue',
              category: 'ค่าปรับออกช้า',
-             amount: expectedFee
+             notes: evalResult.bandLabel,
+             amount: evalResult.fee
            });
         }
         setLateCheckoutApplied(prev => !prev);
       }
     }
     checkAndApplyLateFee();
-  }, [room.status, room.check_out_time, room.booking_id, activeShift]);
+  }, [room.status, room.check_out_time, room.booking_id, room.stay_type, room.id, room.room_type, activeShift, lateRatesReady, lateCheckoutRates, roomMainTypesMap, ratePlans]);
   // คำนวณ Time Band
   const now = getNow();
   const currentHour = now.getHours();
@@ -1465,23 +1515,23 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
 
   // ประเภทหลักของห้องพัก (เตียงเดี่ยว | เตียงคู่ | บ้าน)
   const roomPrimaryType: PrimaryRoomType = roomMainTypesMap[room.id] || inferPrimaryRoomType(room.room_type);
-  // ช่วงเวลา Early Check-in (06:45:00 - 10:44:59 น.)
-  const earlyCheckinBand = (dateOffset === 0) ? getCurrentEarlyCheckinBand(now) : null;
+  // ช่วงเวลา Early Check-in (06:45:00 - 10:44:59 น.) — ใช้เฉพาะค้างคืนเท่านั้น (ชั่วคราวไม่คิด)
+  const earlyCheckinBand = (dateOffset === 0 && activeTab === 'overnight') ? getCurrentEarlyCheckinBand(now) : null;
   const earlyCheckinFee = earlyCheckinBand ? calculateEarlyCheckinFee(earlyCheckinBand, roomPrimaryType, earlyCheckinRates) : 0;
 
   // ซิงค์ค่าบริการ Early Check-in อัตโนมัติ:
-  // - หากเป็นการจองล่วงหน้า (dateOffset > 0): ตัดออกโดยอัตโนมัติ
-  // - หากเช็คอินจริงในเวลา 06:45 - 10:44 น.: เพิ่มเข้าบิลอัตโนมัติ
+  // - หากเป็นการจองล่วงหน้า (dateOffset > 0) หรือพักชั่วคราว (short_stay): ตัดออกโดยอัตโนมัติ
+  // - หากเช็คอินจริงแบบค้างคืนในเวลา 06:45 - 10:44 น.: เพิ่มเข้าบิลอัตโนมัติ
   useEffect(() => {
     if (room.status === 'occupied') return;
 
     const isReservation = dateOffset > 0;
-    if (isReservation) {
-      setDailyExtras(prev => prev.filter(e => !e.isEarlyCheckin && e.id !== 'early_checkin_fee'));
+    if (isReservation || activeTab !== 'overnight') {
+      setDailyExtras(prev => prev.filter(e => (!e.isEarlyCheckin && e.id !== 'early_checkin_fee') || e.isSaved));
       return;
     }
 
-    if (dateOffset === 0 && (activeTab === 'overnight' || activeTab === 'short_stay' || room.status === 'reserved')) {
+    if (dateOffset === 0 && activeTab === 'overnight') {
       if (earlyCheckinBand && earlyCheckinFee > 0) {
         setDailyExtras(prev => {
           const existingIdx = prev.findIndex(e => e.isEarlyCheckin || e.id === 'early_checkin_fee');
@@ -3488,6 +3538,25 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
   const handleExtend = async (type: 'nights' | 'hours') => {
     if (!ensureShiftWritable()) return; // ล็อกกะข้ามวัน (เลย 06:30 น. ต้องปิดกะก่อน)
     if (!room.check_out_time || !activeShift || !room.booking_id) return;
+
+    // กติกาทางเลือก A: ห้ามแปลงห้องชั่วคราวเป็นค้างคืน (ต้องเช็คเอาท์แล้วเช็คอินใหม่เท่านั้น)
+    if (type === 'nights' && room.stay_type === 'short_stay') {
+      alert('🚫 ห้องพักแบบชั่วคราวไม่สามารถต่อเป็นค้างคืนได้ กรุณากดเช็คเอาท์ก่อนแล้วเช็คอินใหม่');
+      return;
+    }
+
+    // ห้ามต่อคืนหากห้องนี้มีคิวจองเข้าพักในวันเดียวกัน (ต้องย้ายห้องให้คิวจองก่อน)
+    if (type === 'nights' && sameDayConflictBooking) {
+      alert(`🚫 ห้องนี้มีคิวจองเข้าพักวันนี้ (${sameDayConflictBooking.guest_name || 'ลูกค้าจอง'}) ไม่สามารถพักต่อได้ กรุณาย้ายห้องให้ลูกค้าที่จองก่อน`);
+      return;
+    }
+
+    // ห้องชั่วคราวเข้าสู่ช่วงที่ 3 (+2:15:00+) -> บังคับเช็คเอาท์เท่านั้น ห้ามต่อชั่วโมง
+    if (type === 'hours' && room.stay_type === 'short_stay' && lateCheckoutEval?.isMandatoryCheckout) {
+      alert('🚫 เกินกำหนดเวลาชั่วคราวช่วงที่ 3 (+2:15 ชม. ขึ้นไป) บังคับเช็คเอาท์เท่านั้น หากต้องการอยู่ต่อต้องเช็คเอาท์และเช็คอินใหม่');
+      return;
+    }
+
     setLoading(true);
     
     const prevCheckout = new Date(room.check_out_time);
@@ -3646,7 +3715,7 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
                   </p>
                 </div>
               )}
-              {earlyCheckinBand && (activeTab === 'overnight' || activeTab === 'short_stay' || room.status === 'reserved') && (
+              {earlyCheckinBand && activeTab === 'overnight' && room.status !== 'occupied' && (
                 <div className="bg-gradient-to-r from-amber-50 to-amber-100/70 border-2 border-amber-400 text-amber-950 p-3.5 rounded-2xl text-xs shadow-xs space-y-2 animate-in fade-in duration-300">
                   <div className="flex items-center justify-between font-black text-amber-900">
                     <div className="flex items-center gap-1.5">
@@ -5742,43 +5811,103 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
                 </div>
               )}
 
-              {/* ต่อเวลาเป็นคืน (แสดงเฉพาะเมื่อดูของวันนี้ และสถานะเข้าพักแล้ว) */}
+              {/* ต่อเวลาเป็นคืน / แจ้งเตือนเช็คเอาท์เลท (แสดงเฉพาะเมื่อดูของวันนี้ และสถานะเข้าพักแล้ว) */}
               {dateOffset === 0 && room.status === 'occupied' && (
                 <>
-                  <div className="flex gap-3">
-                    <div className="flex-1 relative">
-                      <span className="absolute left-3 top-3.5 text-slate-400">🌙</span>
-                      <input 
-                        type="number" min="1" 
-                        value={extendNights} onChange={(e) => setExtendNights(e.target.value === '' ? '' : Number(e.target.value))}
-                        className="w-full border-slate-200 rounded-xl pl-9 pr-4 py-3 font-bold focus:ring-blue-500 focus:border-blue-500 bg-slate-50 placeholder-slate-300"
-                      />
+                  {/* แบนเนอร์แจ้งเตือนกรณีมีคิวจองห้องเดียวกันวันนี้ */}
+                  {sameDayConflictBooking && room.stay_type !== 'short_stay' && (
+                    <div className={`p-3.5 rounded-xl text-xs font-bold border-2 space-y-1 ${
+                      lateCheckoutEval?.status === 'blocked_force_extend_must_checkout'
+                        ? 'bg-rose-50 text-rose-800 border-rose-400'
+                        : 'bg-amber-50 text-amber-900 border-amber-300'
+                    }`}>
+                      <div className="flex items-center gap-1.5 font-black text-sm">
+                        <span>{lateCheckoutEval?.status === 'blocked_force_extend_must_checkout' ? '🚫' : '⚠️'}</span>
+                        <span>
+                          ห้องนี้มีคิวจองเข้าพักวันนี้ ({sameDayConflictBooking.guest_name || 'ลูกค้าจอง'})
+                        </span>
+                      </div>
+                      <p className="font-medium leading-relaxed">
+                        {lateCheckoutEval?.status === 'blocked_force_extend_must_checkout'
+                          ? `เกินเวลา 15:30 น. แล้ว แต่มีคิวจองห้องนี้วันนี้ ระบบจึงไม่บังคับพักต่อ — ต้องเช็คเอาท์เท่านั้น (คิดค่าปรับออกช้าสูงสุด ฿${(lateCheckoutEval?.fee || 0).toLocaleString()}) เว้นแต่จะย้ายห้องให้คิวจองไปห้องอื่นก่อน (หากย้ายสำเร็จระบบจะบังคับพักต่อให้อัตโนมัติ)`
+                          : 'ไม่สามารถบังคับพักต่อหรือต่อคืนให้ห้องนี้ได้ ต้องเช็คเอาท์เท่านั้น (คิดค่าปรับออกช้าได้ถึงช่วง 14:30–15:29:59 น.) เว้นแต่จะย้ายห้องให้ลูกค้าที่จองไปห้องอื่นแทน'}
+                      </p>
                     </div>
-                    <button 
-                      onClick={() => handleExtend('nights')} disabled={loading}
-                      className="bg-slate-800 text-white px-4 rounded-xl font-bold hover:bg-slate-900 active:scale-95"
-                    >
-                      ต่อเวลาพัก (+คืน)
-                    </button>
-                  </div>
+                  )}
+
+                  {/* แบนเนอร์แจ้งเตือนสถานะ Late Check-out ปัจจุบัน (ทั้งค้างคืนและชั่วคราว) */}
+                  {lateCheckoutEval && lateCheckoutEval.fee > 0 && lateCheckoutEval.status !== 'blocked_force_extend_must_checkout' && (
+                    <div className={`p-3 rounded-xl text-xs font-bold border ${
+                      lateCheckoutEval.isMandatoryCheckout
+                        ? 'bg-rose-50 text-rose-800 border-rose-300'
+                        : 'bg-amber-50 text-amber-900 border-amber-200'
+                    }`}>
+                      {lateCheckoutEval.isMandatoryCheckout ? (
+                        <div className="space-y-1">
+                          <div className="font-black text-sm">🚫 บังคับเช็คเอาท์ทันที! ({lateCheckoutEval.bandLabel})</div>
+                          <p className="font-medium">
+                            ระบบคิดค่าปรับออกช้าช่วงที่ 3 จำนวน <b>฿{lateCheckoutEval.fee.toLocaleString()}</b> ลงในบิลแล้ว — หากลูกค้าต้องการอยู่ต่อต้องเช็คเอาท์และเช็คอินใหม่ (เข้าใหม่ จ่ายใหม่)
+                          </p>
+                        </div>
+                      ) : (
+                        <div>
+                          ⏳ เกินกำหนดเวลา: <b>{lateCheckoutEval.bandLabel}</b> • คิดค่าปรับออกช้าอัตโนมัติ <b>฿{lateCheckoutEval.fee.toLocaleString()}</b>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* ต่อเวลาเป็นคืน (เฉพาะค้างคืน และต้องไม่มีคิวจองชนวันนี้) */}
+                  {room.stay_type !== 'short_stay' && !sameDayConflictBooking && (
+                    <div className="flex gap-3">
+                      <div className="flex-1 relative">
+                        <span className="absolute left-3 top-3.5 text-slate-400">🌙</span>
+                        <input 
+                          type="number" min="1" 
+                          value={extendNights} onChange={(e) => setExtendNights(e.target.value === '' ? '' : Number(e.target.value))}
+                          className="w-full border-slate-200 rounded-xl pl-9 pr-4 py-3 font-bold focus:ring-blue-500 focus:border-blue-500 bg-slate-50 placeholder-slate-300"
+                        />
+                      </div>
+                      <button 
+                        onClick={() => handleExtend('nights')} disabled={loading}
+                        className="bg-slate-800 text-white px-4 rounded-xl font-bold hover:bg-slate-900 active:scale-95"
+                      >
+                        ต่อเวลาพัก (+คืน)
+                      </button>
+                    </div>
+                  )}
 
                   {/* ต่อเวลาเป็นชั่วโมง */}
                   {(() => {
-                    let isForceExtend = false;
+                    const isShortStayRoom = room.stay_type === 'short_stay';
+                    let overdueMins = 0;
                     if (room.status === 'occupied' && room.check_out_time) {
                       const coTime = new Date(room.check_out_time).getTime();
-                      const nowTime = getNow().getTime();
-                      if (nowTime > coTime && (nowTime - coTime) / 60000 >= 225) {
-                        isForceExtend = true;
+                      const nowTime = new Date().getTime();
+                      if (nowTime > coTime) {
+                        overdueMins = (nowTime - coTime) / 60000;
                       }
                     }
-                    if (isForceExtend) {
+
+                    if (isShortStayRoom) {
+                      if (overdueMins >= SHORT_STAY_MANDATORY_CHECKOUT_MINUTES) {
+                        return (
+                          <div className="bg-rose-50 text-rose-700 p-3 rounded-lg text-xs font-bold border border-rose-200">
+                            🚫 ชั่วคราวเกินกำหนด +2:15 ชม. (ช่วงที่ 3) — บังคับเช็คเอาท์เท่านั้น หากต้องการอยู่ต่อต้องเช็คเอาท์แล้วเช็คอินใหม่
+                          </div>
+                        );
+                      }
+                    } else if (overdueMins >= OVERNIGHT_FORCE_EXTEND_MINUTES) {
+                      if (sameDayConflictBooking) {
+                        return null;
+                      }
                       return (
                         <div className="bg-red-50 text-red-600 p-3 rounded-lg text-sm font-bold border border-red-200">
-                          🚫 เกินกำหนดเวลา 15:45 น. (บังคับพักต่ออัตโนมัติแล้ว)
+                          🚫 เกินกำหนดเวลา 15:30 น. (บังคับพักต่ออัตโนมัติแล้ว)
                         </div>
                       );
                     }
+
                     return (
                       <div className="flex gap-3">
                         <div className="flex-1 relative">
@@ -5986,7 +6115,7 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
                 </p>
                 {isOneNight && (
                   <p className="text-rose-700 font-semibold">
-                    ⚠️ หมายเหตุ: หากลูกค้าต้องการเข้าพักถึงพรุ่งนี้เที่ยงวัน (วันถัดไป) กรุณากดย้อนกลับเพื่อปรับเป็น <b>2 คืน</b> มิฉะนั้นหลัง 13:45 น. ระบบจะเริ่มคิดค่าปรับออกล่าช้า
+                    ⚠️ หมายเหตุ: หากลูกค้าต้องการเข้าพักถึงพรุ่งนี้เที่ยงวัน (วันถัดไป) กรุณากดย้อนกลับเพื่อปรับเป็น <b>2 คืน</b> มิฉะนั้นหลัง 13:30 น. ระบบจะเริ่มคิดค่าปรับออกล่าช้า
                   </p>
                 )}
               </div>

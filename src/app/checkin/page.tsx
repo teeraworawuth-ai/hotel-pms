@@ -11,6 +11,12 @@ import ShiftManager from "@/app/components/ShiftManager";
 import { logActivity } from "@/lib/activityLog";
 import { computeActiveHeldDeposit, computeKeyDepositParts } from "@/lib/keyDeposit";
 import {
+  OVERNIGHT_GRACE_MINUTES,
+  OVERNIGHT_URGENT_WARNING_MINUTES,
+  SHORT_STAY_GRACE_MINUTES,
+  SHORT_STAY_MANDATORY_CHECKOUT_MINUTES,
+} from "@/lib/lateCheckout";
+import {
   addDaysStr,
   atLocalTime,
   EOD_KEY_PREFIX,
@@ -1715,17 +1721,42 @@ export default function CheckinPage() {
                         <div className="flex-1 w-full h-full flex flex-col items-center justify-start pt-[18px] sm:pt-6 pb-[14px] sm:pb-[18px]">
                           {(() => {
                             let isOverdue = false;
+                            let isUrgentOverdue = false;
                             let overdueMinutes = 0;
+                            const isShortStayRoom = room.stay_type === 'short_stay';
                             if (room.status === 'occupied' && room.check_out_time) {
                               const coTime = new Date(room.check_out_time).getTime();
                               const nowTime = getNow().getTime();
                               if (nowTime >= coTime) {
                                 overdueMinutes = (nowTime - coTime) / (1000 * 60);
-                                if (overdueMinutes >= 105) {
-                                  isOverdue = true;
+                                if (isShortStayRoom) {
+                                  if (overdueMinutes >= SHORT_STAY_GRACE_MINUTES) {
+                                    isOverdue = true;
+                                  }
+                                  if (overdueMinutes >= SHORT_STAY_MANDATORY_CHECKOUT_MINUTES) {
+                                    isUrgentOverdue = true;
+                                  }
+                                } else {
+                                  if (overdueMinutes >= OVERNIGHT_GRACE_MINUTES) {
+                                    isOverdue = true;
+                                  }
+                                  if (overdueMinutes >= OVERNIGHT_URGENT_WARNING_MINUTES) {
+                                    isUrgentOverdue = true;
+                                  }
                                 }
                               }
                             }
+                            const overdueTitle = isShortStayRoom
+                              ? (isUrgentOverdue
+                                  ? 'ชั่วคราวเกิน +2:15 ชม. (ช่วงที่ 3 • บังคับเช็คเอาท์ทันที)'
+                                  : 'ชั่วคราวเกินกำหนดเวลา (+0:30 ชม. ขึ้นไป)')
+                              : (isUrgentOverdue
+                                  ? (room.incoming_today
+                                      ? 'ใกล้/เกิน 15:30 น. และมีคิวจองห้องนี้วันนี้ (ห้ามพักต่อ • ต้องเช็คเอาท์เท่านั้น)'
+                                      : 'ใกล้/เกิน 15:30 น. (บังคับพักต่อ +1 คืน)')
+                                  : (room.incoming_today
+                                      ? 'ค้างคืนเกิน 13:30 น. และมีคิวจองห้องนี้วันนี้'
+                                      : 'ค้างคืนเกินกำหนดเวลา (13:30 น. ขึ้นไป)'));
                             
                             let roomNoColor = 'text-slate-700';
                             if (room.status === 'occupied' || room.status === 'reserved') {
@@ -1754,8 +1785,11 @@ export default function CheckinPage() {
                                 </div>
 
                                 {isOverdue && (
-                                  <span className="absolute -right-[14px] sm:-right-[18px] top-1/2 -translate-y-1/2 flex items-center justify-center">
-                                    {overdueMinutes >= 195 ? (
+                                  <span
+                                    title={overdueTitle}
+                                    className="absolute -right-[14px] sm:-right-[18px] top-1/2 -translate-y-1/2 flex items-center justify-center"
+                                  >
+                                    {isUrgentOverdue ? (
                                       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#1e293b" stroke="#000000" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" className="w-4 h-4 sm:w-[18px] sm:h-[18px]">
                                         <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/>
                                         <line x1="12" y1="9" x2="12" y2="13" stroke="#ffffff"/>
