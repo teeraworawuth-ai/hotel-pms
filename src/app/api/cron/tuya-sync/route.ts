@@ -132,11 +132,14 @@ export async function GET(request: Request) {
     const tuyaSettingsVal = getSetting('tuya_api_keys');
 
     if (tuyaSettingsVal?.keys && Array.isArray(tuyaSettingsVal.keys)) {
+      const seenIds = new Set<string>();
+      // เพิ่มคีย์หลักก่อนเสมอ
       tuyaSettingsVal.keys.forEach((k: any, idx: number) => {
         if (k?.accessId && k?.accessSecret) {
           const accessId = String(k.accessId).trim();
           const accessSecret = String(k.accessSecret).trim();
-          if (accessId && accessSecret) {
+          if (accessId && accessSecret && !seenIds.has(accessId)) {
+            seenIds.add(accessId);
             keyEntries.push({
               keyIndex: idx + 1,
               accessId,
@@ -145,6 +148,26 @@ export async function GET(request: Request) {
                 baseUrl: 'https://openapi-sg.iotbing.com',
                 accessKey: accessId,
                 secretKey: accessSecret,
+              }),
+            });
+          }
+        }
+      });
+      // เพิ่มคีย์สำรองรอสลับประจำแต่ละบัญชีต่อท้าย (ใช้สลับอัตโนมัติเมื่อคีย์หลักหมดอายุ)
+      tuyaSettingsVal.keys.forEach((k: any, idx: number) => {
+        if (k?.standbyAccessId && k?.standbyAccessSecret) {
+          const sId = String(k.standbyAccessId).trim();
+          const sSecret = String(k.standbyAccessSecret).trim();
+          if (sId && sSecret && !seenIds.has(sId)) {
+            seenIds.add(sId);
+            keyEntries.push({
+              keyIndex: idx + 1,
+              accessId: sId,
+              accessIdPrefix: sId.slice(0, 6),
+              ctx: new TuyaContext({
+                baseUrl: 'https://openapi-sg.iotbing.com',
+                accessKey: sId,
+                secretKey: sSecret,
               }),
             });
           }
