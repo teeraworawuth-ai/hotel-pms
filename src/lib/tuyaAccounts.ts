@@ -68,6 +68,16 @@ export function formatThaiShortDate(d?: Date | string | null): string {
   return dt.toLocaleDateString('th-TH', { day: 'numeric', month: 'short', year: '2-digit' });
 }
 
+function addCalendarMonths(base: Date, months: number): Date {
+  const targetMonth = base.getMonth() + months;
+  const result = new Date(base.getFullYear(), targetMonth, base.getDate());
+  // กรณีวันที่ปลายเดือนเกินจำนวนวันของเดือนปลายทาง (เช่น 31 ม.ค. + 1 เดือน) ให้ปัดเป็นวันสุดท้ายของเดือนนั้น
+  if (result.getMonth() !== ((targetMonth % 12) + 12) % 12) {
+    return new Date(base.getFullYear(), targetMonth + 1, 0);
+  }
+  return result;
+}
+
 export function computeAccountLifecycle(
   startDateStr?: string | null,
   extended6Months?: boolean
@@ -93,16 +103,21 @@ export function computeAccountLifecycle(
 
   const start = new Date(`${ymd}T00:00:00`);
   const now = new Date();
-  const daysUsed = Math.max(0, Math.floor((now.getTime() - start.getTime()) / (1000 * 3600 * 24)));
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const daysUsed = Math.max(0, Math.floor((todayStart.getTime() - start.getTime()) / 86400000));
 
-  // หากยังไม่ได้ตั้งค่า extended6Months ชัดเจน และใช้งานเกิน 30 วันแล้ว ให้ตีความว่าขยาย 6 เดือนแล้ว (แก้กลับได้เสมอ)
-  const isExtended = extended6Months !== undefined ? extended6Months : daysUsed > TUYA_TRIAL_DAYS;
+  const trialExpiryDate = addCalendarMonths(start, 1);
+  const fullExpiryDate = addCalendarMonths(start, 7);
+  const trialTotalDays = Math.max(1, Math.round((trialExpiryDate.getTime() - start.getTime()) / 86400000));
+  const fullTotalDays = Math.max(1, Math.round((fullExpiryDate.getTime() - start.getTime()) / 86400000));
+
+  // หากยังไม่ได้ตั้งค่า extended6Months ชัดเจน และใช้งานเกินเดือนแรกแล้ว ให้ตีความว่าขยาย 6 เดือนแล้ว (แก้กลับได้เสมอ)
+  const isExtended = extended6Months !== undefined ? extended6Months : daysUsed > trialTotalDays;
 
   if (!isExtended) {
-    const daysLeft = Math.max(0, TUYA_TRIAL_DAYS - daysUsed);
-    const totalDaysLeft = Math.max(0, TUYA_TOTAL_DAYS - daysUsed);
-    const expiryDate = new Date(start.getTime() + TUYA_TRIAL_DAYS * 86400000);
-    const progressPercent = Math.min(100, (daysUsed / TUYA_TRIAL_DAYS) * 100);
+    const daysLeft = Math.max(0, Math.ceil((trialExpiryDate.getTime() - todayStart.getTime()) / 86400000));
+    const totalDaysLeft = Math.max(0, Math.ceil((fullExpiryDate.getTime() - todayStart.getTime()) / 86400000));
+    const progressPercent = Math.min(100, (daysUsed / trialTotalDays) * 100);
     const severity: TuyaAccountLifecycle['severity'] =
       daysLeft <= 1 ? 'critical' : daysLeft <= 7 ? 'warning' : 'ok';
 
@@ -112,20 +127,19 @@ export function computeAccountLifecycle(
       phaseLabel: daysLeft === 0 ? 'ครบ 1 เดือน (ต้องกดขยายเวลา +6 เดือน)' : 'ช่วงทดลองฟรี (เดือนที่ 1)',
       isExtended: false,
       daysUsed,
-      phaseTotalDays: TUYA_TRIAL_DAYS,
+      phaseTotalDays: trialTotalDays,
       daysLeft,
       totalDaysLeft,
       progressPercent,
-      expiryDate,
+      expiryDate: trialExpiryDate,
       needsExtend6Months: daysLeft <= 7,
       needsKeyReplacement: false,
       severity,
     };
   }
 
-  const totalDaysLeft = Math.max(0, TUYA_TOTAL_DAYS - daysUsed);
-  const expiryDate = new Date(start.getTime() + TUYA_TOTAL_DAYS * 86400000);
-  const progressPercent = Math.min(100, (daysUsed / TUYA_TOTAL_DAYS) * 100);
+  const totalDaysLeft = Math.max(0, Math.ceil((fullExpiryDate.getTime() - todayStart.getTime()) / 86400000));
+  const progressPercent = Math.min(100, (daysUsed / fullTotalDays) * 100);
   const severity: TuyaAccountLifecycle['severity'] =
     totalDaysLeft <= 1 ? 'critical' : totalDaysLeft <= 14 ? 'warning' : 'ok';
 
@@ -135,11 +149,11 @@ export function computeAccountLifecycle(
     phaseLabel: totalDaysLeft === 0 ? 'ครบกำหนด 7 เดือน (ควรสลับไปใช้บัญชีใหม่)' : 'ขยายเวลาแล้ว (+6 เดือน)',
     isExtended: true,
     daysUsed,
-    phaseTotalDays: TUYA_TOTAL_DAYS,
+    phaseTotalDays: fullTotalDays,
     daysLeft: totalDaysLeft,
     totalDaysLeft,
     progressPercent,
-    expiryDate,
+    expiryDate: fullExpiryDate,
     needsExtend6Months: false,
     needsKeyReplacement: totalDaysLeft <= 14,
     severity,
