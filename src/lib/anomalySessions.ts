@@ -36,6 +36,8 @@ export interface AnomalyReviewRecord {
   room_id: string;
   session_start_time: string;
   session_end_time?: string | null;
+  status?: string | null;
+  reason?: string | null;
 }
 
 export interface DetectedAnomalySession {
@@ -53,6 +55,8 @@ export interface DetectedAnomalySession {
   estimatedCost: string;
   endedAtCheckinBookingId?: string;
   anchoredFromBookingId?: string;
+  reviewStatus?: 'normal' | 'fraud' | null;
+  reviewReason?: string | null;
   logs: { ts: number; wattage: number }[];
 }
 
@@ -61,14 +65,14 @@ export const ANOMALY_MIN_DURATION_MS = 15 * 60 * 1000; // อ้างอิง�
 export const ANOMALY_MAX_GAP_MS = 15 * 60 * 1000;      // ขาดช่วงเกิน 15 นาทีถือเป็นรอบใหม่
 export const ANOMALY_PEAK_WATTAGE_THRESHOLD = 15;      // ต้องมีช่วงกินไฟจริง > 15W อย่างน้อย 1 จุดในรอบนั้น
 
-export function isAnomalySessionReviewed(
+export function findMatchingAnomalyReview(
   roomId: string,
   sessStartTs: number,
   sessEndTs: number,
   reviews: AnomalyReviewRecord[]
-): boolean {
+): AnomalyReviewRecord | null {
   const sessDur = Math.max(1, sessEndTs - sessStartTs);
-  return reviews.some((rv) => {
+  const found = reviews.find((rv) => {
     if (rv.room_id !== roomId || !rv.session_start_time) return false;
     const rvStart = new Date(rv.session_start_time).getTime();
     if (!Number.isFinite(rvStart)) return false;
@@ -92,6 +96,16 @@ export function isAnomalySessionReviewed(
     }
     return false;
   });
+  return found || null;
+}
+
+export function isAnomalySessionReviewed(
+  roomId: string,
+  sessStartTs: number,
+  sessEndTs: number,
+  reviews: AnomalyReviewRecord[]
+): boolean {
+  return Boolean(findMatchingAnomalyReview(roomId, sessStartTs, sessEndTs, reviews));
 }
 
 export function detectRoomAnomalySessions(params: {
@@ -104,6 +118,8 @@ export function detectRoomAnomalySessions(params: {
   latestWattage: number;
   reviews: AnomalyReviewRecord[];
   unitCost?: number;
+  /** true = คงรายการที่ตรวจแล้วไว้ในผลลัพธ์พร้อมแนบสถานะ reviewStatus (ใช้ในรายงานการเงินประจำวัน) | false = ซ่อนรายการที่ตรวจแล้ว (ใช้ในหน้ารอตรวจแบบการ์ด) */
+  includeReviewed?: boolean;
 }): {
   sessions: DetectedAnomalySession[];
   preCheckinSplitBookingIds: string[];
@@ -119,6 +135,7 @@ export function detectRoomAnomalySessions(params: {
     latestWattage,
     reviews,
     unitCost = 5,
+    includeReviewed = false,
   } = params;
 
   if (!logsInBizDay || logsInBizDay.length === 0) {
@@ -254,13 +271,17 @@ export function detectRoomAnomalySessions(params: {
     const durationMs = s.endTs - s.startTs;
     const durationMinsExact = durationMs / 60_000;
     const durationMins = Math.round(durationMinsExact);
+    const matchedReview = findMatchingAnomalyReview(roomId, s.startTs, s.endTs, reviews);
+
+    // ถ้าไม่ได้ขอให้รวมรายการที่ตรวจแล้ว (เช่น หน้ารอตรวจแบบการ์ด) ให้ซ่อนรายการที่ตรวจรับรองแล้ว
+    if (!includeReviewed && matchedReview) continue;
+
     // เงื่อนไขเดียวกันทุกหน้า:
     // 1) ต้องเกิน 15 นาที (> 15 นาที คือ 16 นาทีขึ้นไป; ใช้ค่านาทีปัดเศษเพื่อป้องกันเสี้ยววินาทีของ cron เช่น 14.99 vs 15.01 น. ทำให้ผลแกว่ง)
+    //    ยกเว้นกรณี includeReviewed=true และมีประวัติตรวจรับรองเดิมบันทึกไว้แล้ว (เช่น รอบ 15 นาทีเก่า) ให้คงแสดงเพื่อให้รายงานการเงินตรงกับประวัติ 100%
     // 2) ต้องมีการใช้ไฟจริง > 15W อย่างน้อย 1 จุดในรอบ (ป้องกันมิเตอร์สแตนด์บายร้าง 1–5W ทั้งคืน)
-    if (durationMins <= ANOMALY_MIN_DURATION_MINS) continue;
+    if (durationMins <= ANOMALY_MIN_DURATION_MINS && !(includeReviewed && matchedReview)) continue;
     if (s.maxW <= ANOMALY_PEAK_WATTAGE_THRESHOLD) continue;
-
-    if (isAnomalySessionReviewed(roomId, s.startTs, s.endTs, reviews)) continue;
 
     if (s.endedAtCheckinBookingId) preCheckinSplitBookingIds.push(s.endedAtCheckinBookingId);
     if (s.anchoredFromBookingId) postCheckoutSplitBookingIds.push(s.anchoredFromBookingId);
@@ -290,6 +311,12 @@ export function detectRoomAnomalySessions(params: {
     }
     const estimatedCostNum = kwh * unitCost;
 
+    const reviewStatus: 'normal' | 'fraud' | null = matchedReview
+      ? matchedReview.status === 'fraud'
+        ? 'fraud'
+        : 'normal'
+      : null;
+
     sessions.push({
       startTs: s.startTs,
       endTs: s.endTs,
@@ -305,6 +332,8 @@ export function detectRoomAnomalySessions(params: {
       estimatedCost: estimatedCostNum > 0.01 ? estimatedCostNum.toFixed(2) : '0.01',
       endedAtCheckinBookingId: s.endedAtCheckinBookingId,
       anchoredFromBookingId: s.anchoredFromBookingId,
+      reviewStatus,
+      reviewReason: matchedReview?.reason || null,
       logs: s.logs,
     });
   }

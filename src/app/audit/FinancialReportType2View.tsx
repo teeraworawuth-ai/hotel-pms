@@ -70,6 +70,8 @@ export type AuditLogRowItem = {
   advanceCreditPositive?: boolean;
   // Electricity usage / note
   powerWindowDisplay?: string | null;
+  anomalyReviewStatus?: "normal" | "fraud" | null;
+  anomalyReviewReason?: string | null;
   // Chronological sort key (epoch ms) - strictly for ordering rows (06:45:00 -> 06:44:59, oldest date first)
   sortTimestamp?: number;
   isDebtCollection?: boolean;
@@ -3643,11 +3645,24 @@ export default function FinancialReportType2View({
                     <React.Fragment key={sec.shiftIndex}>
                       {visibleRows.map((r) => {
                         if (r.kind === "anomaly" && !r.roomRate) {
+                          const isRevNormal = r.anomalyReviewStatus === "normal";
+                          const isRevFraud = r.anomalyReviewStatus === "fraud";
+                          const revTooltip = isRevFraud
+                            ? `ตรวจแล้ว (ทุจริต): ${r.anomalyReviewReason || "-"}`
+                            : isRevNormal
+                            ? `ตรวจแล้ว (ปกติ): ${r.anomalyReviewReason || "-"}`
+                            : undefined;
+                          const rowToneClass = isRevFraud
+                            ? "bg-rose-300/90 border-y-2 border-rose-600"
+                            : isRevNormal
+                            ? "bg-rose-100/80 border-y border-rose-300"
+                            : "bg-rose-200 border-y border-rose-400";
                           return (
                             <tr
                               key={r.id}
+                              title={revTooltip}
                               onClick={() => canEditReport && !isProto && onClickEditRow?.(r)}
-                              className={`bg-rose-200 border-y border-rose-400 font-bold text-rose-950 item-anomaly ${
+                              className={`${rowToneClass} font-bold text-rose-950 item-anomaly ${
                                 canEditReport && !isProto ? "cursor-pointer hover:bg-rose-300/80" : ""
                               }`}
                             >
@@ -3679,17 +3694,36 @@ export default function FinancialReportType2View({
                               <td className="text-center text-rose-800"></td>
                               <td className="text-center text-rose-800"></td>
                               <td className="text-center font-black text-rose-950">{r.powerWindowDisplay}</td>
-                              <td className="text-center border-r-2 border-slate-700"></td>
+                              <td className="text-center border-r-2 border-slate-700" title={revTooltip}>
+                                {isRevFraud ? (
+                                  <span className="text-rose-700 font-black text-[9px]">🚨</span>
+                                ) : isRevNormal ? (
+                                  <span className="text-emerald-700 font-black text-[10px]">✅</span>
+                                ) : null}
+                              </td>
                             </tr>
                           );
                         }
 
                         if (r.kind === "anomaly" && r.roomRate) {
+                          const isRevNormal = r.anomalyReviewStatus === "normal";
+                          const isRevFraud = r.anomalyReviewStatus === "fraud";
+                          const revTooltip = isRevFraud
+                            ? `ตรวจแล้ว (ทุจริต): ${r.anomalyReviewReason || "-"}`
+                            : isRevNormal
+                            ? `ตรวจแล้ว (ปกติ): ${r.anomalyReviewReason || "-"}`
+                            : undefined;
+                          const rowToneClass = isRevFraud
+                            ? "bg-rose-300/90 border-y-2 border-rose-600"
+                            : isRevNormal
+                            ? "bg-rose-100/80 border-y border-rose-300"
+                            : "bg-rose-200 border-y border-rose-400";
                           return (
                             <tr
                               key={r.id}
+                              title={revTooltip}
                               onClick={() => canEditReport && !isProto && onClickEditRow?.(r)}
-                              className={`bg-rose-200 border-y border-rose-400 font-bold text-rose-950 item-anomaly ${
+                              className={`${rowToneClass} font-bold text-rose-950 item-anomaly ${
                                 canEditReport && !isProto ? "cursor-pointer hover:bg-rose-300/80" : ""
                               }`}
                             >
@@ -3728,7 +3762,13 @@ export default function FinancialReportType2View({
                               <td className="text-center text-rose-800"></td>
                               <td className="text-center text-rose-800"></td>
                               <td className="text-center font-black text-rose-950">{r.powerWindowDisplay}</td>
-                              <td className="text-center border-r-2 border-slate-700"></td>
+                              <td className="text-center border-r-2 border-slate-700" title={revTooltip}>
+                                {isRevFraud ? (
+                                  <span className="text-rose-700 font-black text-[9px]">🚨</span>
+                                ) : isRevNormal ? (
+                                  <span className="text-emerald-700 font-black text-[10px]">✅</span>
+                                ) : null}
+                              </td>
                             </tr>
                           );
                         }

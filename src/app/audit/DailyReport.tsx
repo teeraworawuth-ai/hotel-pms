@@ -452,7 +452,7 @@ export default function DailyReport({
           .eq("target_date", reportDateStr),
         supabase
           .from("anomaly_reviews")
-          .select("room_id, session_start_time, session_end_time")
+          .select("room_id, session_start_time, session_end_time, status, reason")
           .gte("session_start_time", bizStart0645.toISOString())
           .lt("session_start_time", bizEnd0645.toISOString()),
       ]);
@@ -1790,6 +1790,8 @@ export default function DailyReport({
               nowMs: now.getTime(),
               latestWattage: Number(rm.latest_wattage || 0),
               reviews: dayAnomalyReviews,
+              // คงแถวช่วงการใช้ไฟจริงไว้ในรายงานการเงินเสมอแม้ผู้ตรวจจะกดรับรองแล้ว (เพื่อเก็บประวัติความจริงประจำวันและแสดงเครื่องหมายตรวจรับรองในคอลัมน์ "ตรวจ")
+              includeReviewed: true,
             });
 
             preCheckinSplitBookingIds.forEach((id) => preCheckinSplitBookings.add(id));
@@ -1803,12 +1805,17 @@ export default function DailyReport({
                 id: `live-anom-${rm.id}-${sess.startTs}`,
                 kind: "anomaly",
                 rowNo: `${rm.room_no}-${anomSeq++}`,
-                checkInLabel: "⚠️ ไม่มีเช็คอิน",
+                checkInLabel:
+                  sess.reviewStatus === "fraud"
+                    ? "🚨 ไม่มีเช็คอิน (ทุจริต)"
+                    : "⚠️ ไม่มีเช็คอิน",
                 roomNo: rm.room_no,
                 staffName: "",
                 powerWindowDisplay: sess.isOngoing
                   ? `⚡ ${fmtHmShort(sess.startIso)} - ปัจจุบัน (${durText})`
                   : `⚡ ${fmtHmShort(sess.startIso)} - ${fmtHmShort(sess.endIso)} (${durText})`,
+                anomalyReviewStatus: sess.reviewStatus || null,
+                anomalyReviewReason: sess.reviewReason || null,
                 // ใช้เวลาเริ่มเปิดไฟจริงของรอบนี้เป็นเวลาเสมือนสำหรับเรียงแทรกตามลำดับเวลา (ไม่บันทึกเวลาเช็คอิน)
                 sortTimestamp: sess.startTs,
               });
