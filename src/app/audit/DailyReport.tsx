@@ -15,6 +15,7 @@ import { supabase } from "@/lib/supabase";
 import { Shift, useShift } from "@/contexts/ShiftContext";
 import { useSimulatedTime } from "@/contexts/SimulatedTimeContext";
 import { computeKeyDepositParts, fetchActiveKeyDeposits, HeldKeyDepositRoom } from "@/lib/keyDeposit";
+import { AnomalyReviewRecord, detectRoomAnomalySessions } from "@/lib/anomalySessions";
 import {
   addDaysStr,
   atLocalTime,
@@ -451,12 +452,12 @@ export default function DailyReport({
           .eq("target_date", reportDateStr),
         supabase
           .from("anomaly_reviews")
-          .select("room_id, session_start_time")
+          .select("room_id, session_start_time, session_end_time")
           .gte("session_start_time", bizStart0645.toISOString())
           .lt("session_start_time", bizEnd0645.toISOString()),
       ]);
 
-      const dayAnomalyReviews: { room_id: string; session_start_time: string }[] =
+      const dayAnomalyReviews: AnomalyReviewRecord[] =
         (anomalyReviewsRes?.data as any[]) || [];
 
       const todaySmartPricesMap: Record<string, number> = {};
@@ -1748,14 +1749,7 @@ export default function DailyReport({
           return `${hrs}.${String(mins).padStart(2, "0")}`;
         };
 
-        // ตรวจจับแถวผิดปกติ (⚠️ ไม่มีเช็คอิน) ก่อนสร้างแถวเช็คอินปกติ เพื่อให้ทราบรายการที่ต้องตัดความสัมพันธ์ไฟก่อนเช็คอิน/หลังเช็คเอาท์ (> 15 นาที)
-        // เงื่อนไขเฉพาะในรายงานการเงินประจำวัน:
-        // 1) กรองเฉพาะรอบวันธุรกิจ 06:45:00 ถึง 06:44:59 ของวันถัดไป
-        // 2) ใช้ไฟก่อนเช็คอินเกิน 15 นาที: แยกเป็นแถวแดงทันที
-        //    - หากใช้ไฟต่อเนื่องจนถึงเวลาเช็คอิน -> แถวแดงตัดจบที่เวลาเช็คอินปกติพอดี (เช่น 14:00-16:00 (2 ชม.)) และแถวเช็คอินเริ่มนับจากเวลาเช็คอินปกติ
-        //    - หากมีการปิดไฟจริงก่อนเวลาเช็คอิน -> แถวแดงแสดงเวลาปิดไฟตามจริง (เช่น 14:00-15:58 (1.58 ชม.))
-        // 3) ใช้ไฟหลังเช็คเอาท์เกิน 15 นาที: แยกเป็นแถวแดง โดยหากเปิดไฟต่อเนื่องข้ามเวลาเช็คเอาท์ ให้เริ่มเวลาแถวแดงตามเวลาเช็คเอาท์จริง
-        // 4) เรียงลำดับแถวแดงด้วยเวลาเริ่มใช้ไฟจริง (sortTimestamp) แทรกตามเวลาจริงเหมือนเดิมโดยไม่บันทึกเวลาเช็คอิน
+        // ตรวจจับแถวผิดปกติ (⚠️ ไม่มีเช็คอิน) ด้วยฟังก์ชันกลาง detectRoomAnomalySessions ชุดเดียวกับหน้ารายงานความผิดปกติ (/api/audit/anomalies) 100%
         const preCheckinSplitBookings = new Set<string>();
         const postCheckoutSplitBookings = new Set<string>();
 
@@ -1783,137 +1777,27 @@ export default function DailyReport({
               .filter((w) => w.outMs >= bizStart0645.getTime() - 15 * 60 * 1000 && w.inMs <= bizEnd0645.getTime() + 15 * 60 * 1000)
               .sort((a, b) => a.inMs - b.inMs);
 
-            type RawPowerSession = {
-              startTs: number;
-              endTs: number;
-              startIso: string;
-              endIso: string;
-              isOngoing: boolean;
-              endedAtCheckinBookingId?: string;
-              anchoredFromBookingId?: string;
-            };
+            const {
+              sessions,
+              preCheckinSplitBookingIds,
+              postCheckoutSplitBookingIds,
+            } = detectRoomAnomalySessions({
+              roomId: rm.id,
+              logsInBizDay,
+              stayWindows: roomStayWindows,
+              bizStartMs: bizStart0645.getTime(),
+              dateOffset,
+              nowMs: now.getTime(),
+              latestWattage: Number(rm.latest_wattage || 0),
+              reviews: dayAnomalyReviews,
+            });
 
-            const sessions: RawPowerSession[] = [];
-            let cur: Omit<RawPowerSession, "isOngoing"> | null = null;
-            let lastInsideHighBooking: (typeof roomStayWindows)[number] | null = null;
-            let lastInsideHighTs = 0;
-
-            for (const l of logsInBizDay) {
-              const coveringBooking = roomStayWindows.find((bw) => l.ts >= bw.inMs && l.ts <= bw.outMs);
-
-              if (coveringBooking) {
-                if (cur) {
-                  // หากไฟยังเปิดต่อเนื่อง (>15W) ข้ามมาจนถึงเวลาเช็คอินของห้องนี้โดยไม่ดับก่อน -> ตัดจบแถวแดงที่เวลาเช็คอินพอดี
-                  if (l.wattage > 15 && coveringBooking.inMs - cur.endTs <= 15 * 60 * 1000 && coveringBooking.inMs > cur.startTs) {
-                    sessions.push({
-                      ...cur,
-                      endTs: coveringBooking.inMs,
-                      endIso: coveringBooking.inIso,
-                      isOngoing: false,
-                      endedAtCheckinBookingId: coveringBooking.bookingId,
-                    });
-                  } else {
-                    sessions.push({ ...cur, isOngoing: false });
-                  }
-                  cur = null;
-                }
-                if (l.wattage > 15) {
-                  lastInsideHighBooking = coveringBooking;
-                  lastInsideHighTs = l.ts;
-                } else {
-                  lastInsideHighBooking = null;
-                }
-                continue;
-              }
-
-              // นอกช่วงเวลาเข้าพักจริง
-              if (l.wattage <= 15) {
-                // มีการปิดไฟฟ้าจริง -> จบรอบตามเวลาปิดไฟจริง
-                if (cur) {
-                  sessions.push({ ...cur, isOngoing: false });
-                  cur = null;
-                }
-                lastInsideHighBooking = null;
-                continue;
-              }
-
-              // นอกช่วงเข้าพักจริง และกำลังไฟ > 15W
-              if (!cur) {
-                // ตรวจสอบว่าเปิดไฟต่อเนื่องข้ามเวลาเช็คเอาท์ของห้องก่อนหน้าหรือไม่
-                const isContinuousPostCheckout =
-                  lastInsideHighBooking &&
-                  lastInsideHighBooking.ended &&
-                  l.ts > lastInsideHighBooking.outMs &&
-                  l.ts - lastInsideHighBooking.outMs <= 15 * 60 * 1000 &&
-                  lastInsideHighBooking.outMs - lastInsideHighTs <= 15 * 60 * 1000 &&
-                  lastInsideHighBooking.outMs >= bizStart0645.getTime();
-
-                if (isContinuousPostCheckout && lastInsideHighBooking) {
-                  cur = {
-                    startTs: lastInsideHighBooking.outMs,
-                    endTs: l.ts,
-                    startIso: lastInsideHighBooking.outIso,
-                    endIso: l.recorded_at,
-                    anchoredFromBookingId: lastInsideHighBooking.bookingId,
-                  };
-                } else {
-                  cur = {
-                    startTs: l.ts,
-                    endTs: l.ts,
-                    startIso: l.recorded_at,
-                    endIso: l.recorded_at,
-                  };
-                }
-                lastInsideHighBooking = null;
-              } else if (l.ts - cur.endTs > 15 * 60 * 1000) {
-                sessions.push({ ...cur, isOngoing: false });
-                cur = {
-                  startTs: l.ts,
-                  endTs: l.ts,
-                  startIso: l.recorded_at,
-                  endIso: l.recorded_at,
-                };
-              } else {
-                cur.endTs = l.ts;
-                cur.endIso = l.recorded_at;
-              }
-            }
-
-            if (cur) {
-              let isOngoing = false;
-              let endTs = cur.endTs;
-              let endIso = cur.endIso;
-              if (dateOffset === 0) {
-                const timeSinceLastMin = (now.getTime() - cur.endTs) / 60000;
-                const stillDrawing = Number(rm.latest_wattage || 0) > 15;
-                if (timeSinceLastMin <= 12 && stillDrawing) {
-                  endTs = now.getTime();
-                  endIso = now.toISOString();
-                  isOngoing = true;
-                }
-              }
-              sessions.push({ ...cur, endTs, endIso, isOngoing });
-            }
+            preCheckinSplitBookingIds.forEach((id) => preCheckinSplitBookings.add(id));
+            postCheckoutSplitBookingIds.forEach((id) => postCheckoutSplitBookings.add(id));
 
             let anomSeq = 1;
             sessions.forEach((sess) => {
-              const durationMs = sess.endTs - sess.startTs;
-              // เงื่อนไข: ต้องเกิน 15 นาที (<= 15 นาที ถือเป็นช่วงผ่อนผันปกติ ไม่แยกแถวแดง)
-              if (durationMs <= 15 * 60 * 1000) return;
-
-              const isReviewed = dayAnomalyReviews.some(
-                (rv) => rv.room_id === rm.id && Math.abs(new Date(rv.session_start_time).getTime() - sess.startTs) < 60000
-              );
-              if (isReviewed) return;
-
-              if (sess.endedAtCheckinBookingId) {
-                preCheckinSplitBookings.add(sess.endedAtCheckinBookingId);
-              }
-              if (sess.anchoredFromBookingId) {
-                postCheckoutSplitBookings.add(sess.anchoredFromBookingId);
-              }
-
-              const durText = fmtAnomalyDuration(durationMs);
+              const durText = fmtAnomalyDuration(sess.durationMs);
               const slot = getSlotForShiftOrTime(undefined, sess.startIso);
               slotRows[slot].push({
                 id: `live-anom-${rm.id}-${sess.startTs}`,
