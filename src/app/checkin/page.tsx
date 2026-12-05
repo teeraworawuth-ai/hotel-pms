@@ -157,8 +157,20 @@ export default function CheckinPage() {
         
         if (room.status === 'cleaning') {
           logHousekeeping(room, 'done');
-          setRooms(prev => prev.map(r => r.id === room.id ? { ...r, status: 'available', current_status: 'ว่าง' } : r));
+          const willBeReservedToday = Boolean(room.incoming_today && dateOffset === 0);
+          setRooms(prev =>
+            prev.map(r =>
+              r.id === room.id
+                ? {
+                    ...r,
+                    status: willBeReservedToday ? 'reserved' : 'available',
+                    current_status: willBeReservedToday ? 'จองแล้ว' : 'ว่าง',
+                  }
+                : r
+            )
+          );
           await supabase.from('rooms').update({ status: 'available', current_status: 'ว่าง' }).eq('id', room.id);
+          await fetchData(true);
         }
         lastTapRef.current[room.id] = 0;
       } else {
@@ -181,7 +193,7 @@ export default function CheckinPage() {
           } else if (room.status === 'cleaning') {
             setRooms(prev => prev.map(r => r.id === room.id ? { ...r, status: 'dirty', current_status: 'รอทำความสะอาด' } : r));
             logHousekeeping(room, 'cancel');
-            await supabase.from('rooms').update({ status: 'dirty', current_status: 'กำลังทำความสะอาด' }).eq('id', room.id);
+            await supabase.from('rooms').update({ status: 'dirty', current_status: 'รอทำความสะอาด' }).eq('id', room.id);
           }
         }, 400);
       }
@@ -1876,28 +1888,39 @@ export default function CheckinPage() {
                         </div>
 
                         {/* Right Section (7-Day Availability Indicator) */}
-                        {((room.has_upcoming && room.upcoming_days && room.upcoming_days.length > 0) || (room.incoming_today && (room.status === 'occupied' || room.status === 'dirty'))) && (
-                          <div className={`absolute top-0 right-1 bottom-[18px] flex flex-col items-end ${((room.upcoming_days?.length || 0) + (room.incoming_today && (room.status === 'occupied' || room.status === 'dirty') ? 1 : 0)) >= 6 ? 'justify-between py-1 gap-0' : 'gap-[2px] pt-1'} text-slate-400 overflow-hidden pr-0.5`}>
-                            {room.incoming_today && (room.status === 'occupied' || room.status === 'dirty') && (
-                              <span className="font-black leading-none text-[11px] text-emerald-500 animate-[pulse_1s_ease-in-out_infinite]">
-                                {displayDate.getDate()}
-                              </span>
-                            )}
-                            {room.upcoming_days?.map((dateNum, i) => {
-                              const isUrgent = dateNum === tomorrowDayNum;
-                              const totalItems = (room.upcoming_days?.length || 0) + (room.incoming_today && (room.status === 'occupied' || room.status === 'dirty') ? 1 : 0);
-                              const textSize = totalItems >= 6 ? (isUrgent ? 'text-[9px]' : 'text-[8px]') : (isUrgent ? 'text-[11px]' : 'text-[10px]');
-                              return (
-                                <span 
-                                  key={i} 
-                                  className={`font-black leading-none ${textSize} ${isUrgent ? "text-emerald-500 animate-[pulse_2s_ease-in-out_infinite]" : ""}`}
+                        {(() => {
+                          const showIncomingToday = Boolean(
+                            room.incoming_today &&
+                            (room.status === 'occupied' || room.status === 'dirty' || room.status === 'cleaning')
+                          );
+                          const hasUpcomingList = Boolean(room.has_upcoming && room.upcoming_days && room.upcoming_days.length > 0);
+                          if (!hasUpcomingList && !showIncomingToday) return null;
+                          const totalItems = (room.upcoming_days?.length || 0) + (showIncomingToday ? 1 : 0);
+                          return (
+                            <div className={`absolute top-0 right-1 bottom-[18px] flex flex-col items-end ${totalItems >= 6 ? 'justify-between py-1 gap-0' : 'gap-[2px] pt-1'} text-slate-400 overflow-hidden pr-0.5`}>
+                              {showIncomingToday && (
+                                <span
+                                  className="font-black leading-none text-[11px] text-emerald-500 animate-[pulse_1s_ease-in-out_infinite]"
+                                  title="มีคิวจองเข้าพักวันนี้"
                                 >
-                                  {dateNum}
+                                  {displayDate.getDate()}
                                 </span>
-                              );
-                            })}
-                          </div>
-                        )}
+                              )}
+                              {room.upcoming_days?.map((dateNum, i) => {
+                                const isUrgent = dateNum === tomorrowDayNum;
+                                const textSize = totalItems >= 6 ? (isUrgent ? 'text-[9px]' : 'text-[8px]') : (isUrgent ? 'text-[11px]' : 'text-[10px]');
+                                return (
+                                  <span 
+                                    key={i} 
+                                    className={`font-black leading-none ${textSize} ${isUrgent ? "text-emerald-500 animate-[pulse_2s_ease-in-out_infinite]" : ""}`}
+                                  >
+                                    {dateNum}
+                                  </span>
+                                );
+                              })}
+                            </div>
+                          );
+                        })()}
 
                         {/* Booking Note / Group Master / Key Deposit Indicators (Bottom-Right above White Financial Bar) */}
                         {(room.booking_note || (room.group_info && room.is_group_master) || (room.status === 'occupied' && (room.held_key_deposit || 0) > 0)) && (
