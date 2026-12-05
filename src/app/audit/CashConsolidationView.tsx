@@ -20,8 +20,13 @@ type LocBox = {
   note?: string;
 };
 
-// 4 สาขา: ซอย 1, ซอย 2, ซามีญ่า, โรงแรม
-const LOCATIONS = ["ซอย1", "ซอย2", "ซามีญ่า", "โรงแรม"];
+// 4 สาขา: ซอย 1, ซอย 2, ซามีญ่า, โรงแรม 3 ชั้น
+const LOCATIONS = ["ซอย1", "ซอย2", "ซามีญ่า", "โรงแรม 3 ชั้น"];
+const normalizeLegacyLocation = (loc?: string | null): string => {
+  const s = String(loc || "").trim();
+  if (s === "โรงแรม" || s === "โรงแรม3ชั้น") return "โรงแรม 3 ชั้น";
+  return s;
+};
 
 export default function CashConsolidationView({ dateOffset }: { dateOffset: number }) {
   const { getActiveBusinessDate } = useShift();
@@ -55,7 +60,7 @@ export default function CashConsolidationView({ dateOffset }: { dateOffset: numb
     ซอย1: "",
     ซอย2: "",
     ซามีญ่า: "",
-    โรงแรม: "",
+    "โรงแรม 3 ชั้น": "",
   });
 
   useEffect(() => {
@@ -76,19 +81,23 @@ export default function CashConsolidationView({ dateOffset }: { dateOffset: numb
         (settingsData || []).forEach((row: any) => {
           const m = String(row.key || "").match(/^mgr_cash_box_(.+)_(\d{4}-\d{2}-\d{2})$/);
           if (m && row.value) {
-            if (!mgrBoxMap[m[1]]) mgrBoxMap[m[1]] = {};
-            mgrBoxMap[m[1]][m[2]] = row.value;
+            const normLoc = normalizeLegacyLocation(m[1]);
+            if (!mgrBoxMap[normLoc]) mgrBoxMap[normLoc] = {};
+            // หากมีคีย์ใหม่ "โรงแรม 3 ชั้น" อยู่แล้ว ให้ใช้คีย์ใหม่เป็นหลัก (คีย์เก่า "โรงแรม" ใช้เป็นค่าสำรอง)
+            if (!mgrBoxMap[normLoc][m[2]] || m[1] === normLoc) {
+              mgrBoxMap[normLoc][m[2]] = row.value;
+            }
           }
         });
 
         const computeForLoc = (loc: string): LocBox => {
           const matchLocShift = (s: any) => {
-            const sLoc = s.shift_location || shiftMeta[s.id]?.shift_location || inferShiftLocation(s.staff_name, null);
-            return sLoc === loc;
+            const rawLoc = s.shift_location || shiftMeta[s.id]?.shift_location || inferShiftLocation(s.staff_name, null);
+            return normalizeLegacyLocation(rawLoc) === loc;
           };
           const locShiftIds = new Set(allShifts.filter(matchLocShift).map((s: any) => s.id));
           const matchLocHandover = (h: any) =>
-            h.shift_location ? h.shift_location === loc : locShiftIds.has(h.shift_id);
+            h.shift_location ? normalizeLegacyLocation(h.shift_location) === loc : locShiftIds.has(h.shift_id);
 
           // สะสมยอดยกมาตั้งแต่วันที่เริ่มใช้งานจริง 2026-11-24 ถึงวันก่อนหน้า (ตรงกับ DailyReport.tsx 100%)
           const locMgrBoxByDate = mgrBoxMap[loc] || {};
@@ -418,7 +427,7 @@ export default function CashConsolidationView({ dateOffset }: { dateOffset: numb
         action: "update",
         staffName: editorName,
         target: `นำฝากธนาคารรวมทุกสาขา (${businessDateStr})`,
-        details: `นำฝากธนาคารรวม ฿${totalDep.toLocaleString()} (ซอย1: ฿${(splits["ซอย1"] || 0).toLocaleString()}, ซอย2: ฿${(splits["ซอย2"] || 0).toLocaleString()}, ซามีญ่า: ฿${(splits["ซามีญ่า"] || 0).toLocaleString()}, โรงแรม: ฿${(splits["โรงแรม"] || 0).toLocaleString()})`,
+        details: `นำฝากธนาคารรวม ฿${totalDep.toLocaleString()} (ซอย1: ฿${(splits["ซอย1"] || 0).toLocaleString()}, ซอย2: ฿${(splits["ซอย2"] || 0).toLocaleString()}, ซามีญ่า: ฿${(splits["ซามีญ่า"] || 0).toLocaleString()}, โรงแรม 3 ชั้น: ฿${(splits["โรงแรม 3 ชั้น"] || 0).toLocaleString()})`,
       });
 
       setStatusMsg(`✅ บันทึกยอดฝากธนาคารรวม ฿${totalDep.toLocaleString()} และหักออกจากยอดยกไปของทุกสาขาเรียบร้อยแล้ว`);
@@ -450,7 +459,7 @@ export default function CashConsolidationView({ dateOffset }: { dateOffset: numb
             <span>💼 รวมเงินสดผู้จัดการ 4 สาขา &amp; บริหารเงินฝากธนาคาร</span>
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            รอบบัญชี: <b className="text-slate-800">{dateLabel}</b> • เปรียบเทียบกล่อง 1–5 (ซอย 1, ซอย 2, ซามีญ่า, โรงแรม) และบันทึกยกมา / รับสุทธิ / จ่ายนอกกะ / ฝากธนาคาร เชื่อมตรงกับรายงานประจำวันอัตโนมัติ
+            รอบบัญชี: <b className="text-slate-800">{dateLabel}</b> • เปรียบเทียบกล่อง 1–5 (ซอย 1, ซอย 2, ซามีญ่า, โรงแรม 3 ชั้น) และบันทึกยกมา / รับสุทธิ / จ่ายนอกกะ / ฝากธนาคาร เชื่อมตรงกับรายงานประจำวันอัตโนมัติ
           </p>
         </div>
         <button

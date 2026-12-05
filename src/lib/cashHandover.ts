@@ -68,6 +68,8 @@ export function inferShiftLocation(
   if (name.includes("ซอย1") || name.includes("ซอย 1") || name.includes("โอลีฟ")) return "ซอย1";
   if (name.includes("ซอย2") || name.includes("ซอย 2")) return "ซอย2";
   if (name.includes("ซามิญา") || name.includes("ซามีญ่า")) return "ซามีญ่า";
+  if (name.includes("โรงแรม 8") || name.includes("โรงแรม8")) return "โรงแรม 8 ชั้น";
+  if (name.includes("โรงแรม 3") || name.includes("โรงแรม3") || name.includes("โรงแรม")) return "โรงแรม 3 ชั้น";
   if (allowedLocations && allowedLocations.length === 1) return allowedLocations[0];
   return null;
 }

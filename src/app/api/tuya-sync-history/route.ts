@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { supabase } from '@/lib/supabase';
+import { getActiveAccountsForGroup, getStandbyAccountsForGroup, normalizeTuyaGroups } from '@/lib/tuyaAccounts';
 const { TuyaContext } = require('@tuya/tuya-connector-nodejs');
 
 export async function GET(request: Request) {
@@ -8,39 +9,55 @@ export async function GET(request: Request) {
     const specificRoomId = url.searchParams.get('room_id');
     const specificDeviceId = url.searchParams.get('device_id');
 
-    // 1. ตรวจสอบและเตรียม Tuya Contexts
-    let contexts: any[] = [];
+    // 1. ตรวจสอบและเตรียม Tuya Contexts (รองรับโครงสร้าง 4 วง Multi-Active ใหม่ทั้งหมด)
+    const contexts: any[] = [];
+    const seenAccessIds = new Set<string>();
 
     const { data: tuyaSettings } = await supabase
       .from('system_settings')
       .select('value')
       .eq('key', 'tuya_api_keys')
-      .single();
+      .maybeSingle();
 
-    if (tuyaSettings?.value?.keys && Array.isArray(tuyaSettings.value.keys)) {
-      const validKeys = tuyaSettings.value.keys.filter((k: any) => k.accessId && k.accessSecret);
-      if (validKeys.length > 0) {
-        contexts = validKeys.map((k: any) => new TuyaContext({
-          baseUrl: 'https://openapi-sg.iotbing.com',
-          accessKey: k.accessId,
-          secretKey: k.accessSecret,
-        }));
-      }
-    } else if (tuyaSettings?.value?.accessId && tuyaSettings?.value?.accessSecret) {
-      contexts = [new TuyaContext({
-        baseUrl: 'https://openapi-sg.iotbing.com',
-        accessKey: tuyaSettings.value.accessId,
-        secretKey: tuyaSettings.value.accessSecret,
-      })];
-    }
+    const groups = normalizeTuyaGroups(tuyaSettings?.value);
+    groups.forEach((grp) => {
+      getActiveAccountsForGroup(grp).forEach((acc) => {
+        if (acc.accessId && acc.accessSecret && !seenAccessIds.has(acc.accessId)) {
+          seenAccessIds.add(acc.accessId);
+          contexts.push(
+            new TuyaContext({
+              baseUrl: 'https://openapi-sg.iotbing.com',
+              accessKey: acc.accessId,
+              secretKey: acc.accessSecret,
+            })
+          );
+        }
+      });
+    });
+    groups.forEach((grp) => {
+      getStandbyAccountsForGroup(grp).forEach((acc) => {
+        if (acc.accessId && acc.accessSecret && !seenAccessIds.has(acc.accessId)) {
+          seenAccessIds.add(acc.accessId);
+          contexts.push(
+            new TuyaContext({
+              baseUrl: 'https://openapi-sg.iotbing.com',
+              accessKey: acc.accessId,
+              secretKey: acc.accessSecret,
+            })
+          );
+        }
+      });
+    });
 
     if (contexts.length === 0) {
       if (process.env.TUYA_ACCESS_ID && process.env.TUYA_ACCESS_SECRET) {
-        contexts = [new TuyaContext({
-          baseUrl: 'https://openapi-sg.iotbing.com',
-          accessKey: process.env.TUYA_ACCESS_ID,
-          secretKey: process.env.TUYA_ACCESS_SECRET,
-        })];
+        contexts.push(
+          new TuyaContext({
+            baseUrl: 'https://openapi-sg.iotbing.com',
+            accessKey: process.env.TUYA_ACCESS_ID,
+            secretKey: process.env.TUYA_ACCESS_SECRET,
+          })
+        );
       } else {
         return NextResponse.json({ error: 'Missing Tuya credentials.' }, { status: 400 });
       }

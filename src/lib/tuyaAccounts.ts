@@ -5,14 +5,27 @@ export interface TuyaAccountItem {
   accessSecret: string;
   startDate: string; // YYYY-MM-DD
   extended6Months?: boolean;
+  /** 'active' = ดึงข้อมูลจริงพร้อมกันได้หลายบัญชีในวงเดียว | 'standby' = สำรองรอสลับรอบ 1+6 เดือน (ไม่ใช้โควตาจนกว่าจะสลับ/failover) */
+  status: 'active' | 'standby';
+  /** สถานที่ที่กำหนดให้บัญชีนี้รับผิดชอบ (เช่น ['ซามีญ่า'], ['ซอย1']) */
+  assignedLocations?: string[];
 }
 
 export interface TuyaDeviceGroup {
-  groupIndex: number; // 1, 2, 3 (รองรับวงละ 50 เครื่อง รวม 150 เครื่อง)
+  groupIndex: number; // 1, 2, 3, 4 (รองรับครบแผนระยะยาว 4 วง)
   groupName: string;
-  activeAccountId: string;
+  targetPlan: string; // ผังเป้าหมายระยะยาวกำกับไว้บนการ์ด
+  activeAccountId: string; // คงไว้เพื่อความเข้ากันได้ย้อนหลัง (ชี้ไปยังบัญชี active ตัวแรกของวง)
   accounts: TuyaAccountItem[];
 }
+
+export interface TuyaAccountQuotaEntry {
+  calls_used_this_month: number;
+  last_reset_date: string;
+  last_call_at?: string;
+}
+
+export type TuyaQuotaByAccountMap = Record<string, TuyaAccountQuotaEntry>;
 
 // โครงสร้างเดิม (คงไว้เพื่อความเข้ากันได้ย้อนหลัง)
 export interface TuyaKeyAccount {
@@ -44,10 +57,44 @@ export interface TuyaAccountLifecycle {
   severity: 'ok' | 'warning' | 'critical' | 'unknown';
 }
 
+export const TUYA_TOTAL_GROUPS = 4;
 export const TUYA_MAX_DEVICES_PER_ACCOUNT = 50;
+export const TUYA_MONTHLY_QUOTA_PER_ACCOUNT = 53909; // 0.2 USD / 3.71 USD * 1,000,000 calls/month
+export const TUYA_ONLINE_CHECK_INTERVAL_MINUTES = 7.5; // 7 นาที 30 วินาที
 export const TUYA_TRIAL_DAYS = 30;
 export const TUYA_EXTENSION_DAYS = 180;
-export const TUYA_TOTAL_DAYS = TUYA_TRIAL_DAYS + TUYA_EXTENSION_DAYS; // 210 วัน (1+6 เดือน)
+export const TUYA_TOTAL_DAYS = TUYA_TRIAL_DAYS + TUYA_EXTENSION_DAYS;
+
+export const ALL_HOTEL_LOCATIONS = [
+  'ซอย1',
+  'ซอย2',
+  'ซามีญ่า',
+  'โรงแรม 3 ชั้น',
+  'โรงแรม 8 ชั้น',
+] as const;
+
+export const DEFAULT_GROUP_CONFIGS: { groupIndex: number; defaultName: string; targetPlan: string }[] = [
+  {
+    groupIndex: 1,
+    defaultName: 'วงที่ 1',
+    targetPlan: 'เป้าหมายระยะยาว: ซอย 1 (≤40) + โรงแรม 8 ชั้น (8 ห้อง) • ≤48 เครื่อง',
+  },
+  {
+    groupIndex: 2,
+    defaultName: 'วงที่ 2',
+    targetPlan: 'เป้าหมายระยะยาว: ซอย 2 (≤40) + โรงแรม 8 ชั้น (8 ห้อง) • ≤48 เครื่อง',
+  },
+  {
+    groupIndex: 3,
+    defaultName: 'วงที่ 3',
+    targetPlan: 'เป้าหมายระยะยาว: ซามีญ่า (~19) + โรงแรม 3 ชั้น (<30) • ≤49 เครื่อง',
+  },
+  {
+    groupIndex: 4,
+    defaultName: 'วงที่ 4',
+    targetPlan: 'เป้าหมายระยะยาว: โรงแรม 8 ชั้น ส่วนที่เหลือ • <44 เครื่อง',
+  },
+];
 
 export function createAccountId(groupIndex: number, suffix?: string): string {
   return `g${groupIndex}_${suffix || `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`}`;
@@ -71,7 +118,6 @@ export function formatThaiShortDate(d?: Date | string | null): string {
 function addCalendarMonths(base: Date, months: number): Date {
   const targetMonth = base.getMonth() + months;
   const result = new Date(base.getFullYear(), targetMonth, base.getDate());
-  // กรณีวันที่ปลายเดือนเกินจำนวนวันของเดือนปลายทาง (เช่น 31 ม.ค. + 1 เดือน) ให้ปัดเป็นวันสุดท้ายของเดือนนั้น
   if (result.getMonth() !== ((targetMonth % 12) + 12) % 12) {
     return new Date(base.getFullYear(), targetMonth + 1, 0);
   }
@@ -111,7 +157,6 @@ export function computeAccountLifecycle(
   const trialTotalDays = Math.max(1, Math.round((trialExpiryDate.getTime() - start.getTime()) / 86400000));
   const fullTotalDays = Math.max(1, Math.round((fullExpiryDate.getTime() - start.getTime()) / 86400000));
 
-  // หากยังไม่ได้ตั้งค่า extended6Months ชัดเจน และใช้งานเกินเดือนแรกแล้ว ให้ตีความว่าขยาย 6 เดือนแล้ว (แก้กลับได้เสมอ)
   const isExtended = extended6Months !== undefined ? extended6Months : daysUsed > trialTotalDays;
 
   if (!isExtended) {
@@ -160,49 +205,71 @@ export function computeAccountLifecycle(
   };
 }
 
+/** คืนค่าบัญชีทั้งหมดในวงที่เปิดสถานะ 'active' (ทำงานคู่ขนานพร้อมกันได้หลายบัญชี เช่น 2 บัญชี = 100 เครื่อง) */
+export function getActiveAccountsForGroup(group: TuyaDeviceGroup): TuyaAccountItem[] {
+  if (!group.accounts || group.accounts.length === 0) return [];
+  return group.accounts.filter((a) => a.status !== 'standby' && a.accessId && a.accessSecret);
+}
+
+/** คืนค่าบัญชีสำรอง ('standby') ในวงเดียวกัน */
+export function getStandbyAccountsForGroup(group: TuyaDeviceGroup): TuyaAccountItem[] {
+  if (!group.accounts || group.accounts.length === 0) return [];
+  return group.accounts.filter((a) => a.status === 'standby' && a.accessId && a.accessSecret);
+}
+
+/** คืนค่าบัญชี Active ตัวแรกของวง (เพื่อความเข้ากันได้ย้อนหลัง) */
 export function getActiveAccountForGroup(group: TuyaDeviceGroup): TuyaAccountItem | null {
-  if (!group.accounts || group.accounts.length === 0) return null;
-  const found = group.accounts.find((a) => a.id === group.activeAccountId && a.accessId && a.accessSecret);
-  if (found) return found;
+  const actives = getActiveAccountsForGroup(group);
+  if (actives.length > 0) {
+    return actives.find((a) => a.id === group.activeAccountId) || actives[0];
+  }
   return group.accounts.find((a) => a.accessId && a.accessSecret) || group.accounts[0] || null;
 }
 
 /**
- * แปลงข้อมูล tuya_api_keys (รองรับทั้งรูปแบบ groups ใหม่ และ keys เดิม) ให้เป็น 3 วงอุปกรณ์
+ * แปลงข้อมูล tuya_api_keys (รองรับทั้งรูปแบบ groups 3/4 วง และ keys เดิม) ให้เป็น 4 วงตามแผนระยะยาว
  */
 export function normalizeTuyaGroups(rawValue: any, legacyKeyStartDate?: string | null): TuyaDeviceGroup[] {
-  const defaultGroupNames = ['วงที่ 1', 'วงที่ 2', 'วงที่ 3 (รองรับขยายเพิ่ม / สำรอง)'];
-
-  // 1. หากมีโครงสร้าง groups อยู่แล้ว
   if (rawValue && Array.isArray(rawValue.groups) && rawValue.groups.length > 0) {
     const out: TuyaDeviceGroup[] = [];
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < TUYA_TOTAL_GROUPS; i++) {
+      const def = DEFAULT_GROUP_CONFIGS[i];
       const g = rawValue.groups[i];
       if (g) {
         const accounts: TuyaAccountItem[] = Array.isArray(g.accounts)
-          ? g.accounts.map((a: any, aIdx: number) => ({
-              id: String(a.id || createAccountId(i + 1, `a${aIdx + 1}`)),
-              label: String(a.label || ''),
-              accessId: String(a.accessId || '').trim(),
-              accessSecret: String(a.accessSecret || '').trim(),
-              startDate: toDateInputStr(a.startDate),
-              ...(typeof a.extended6Months === 'boolean' ? { extended6Months: a.extended6Months } : {}),
-            }))
+          ? g.accounts.map((a: any, aIdx: number) => {
+              // อัปเกรดข้อมูลเดิมที่ยังไม่มี field status: ตัวที่ตรง activeAccountId = active, อื่นๆ = standby
+              const inferredStatus: 'active' | 'standby' =
+                a.status === 'active' || a.status === 'standby'
+                  ? a.status
+                  : !g.activeAccountId || a.id === g.activeAccountId
+                  ? 'active'
+                  : 'standby';
+              return {
+                id: String(a.id || createAccountId(i + 1, `a${aIdx + 1}`)),
+                label: String(a.label || ''),
+                accessId: String(a.accessId || '').trim(),
+                accessSecret: String(a.accessSecret || '').trim(),
+                startDate: toDateInputStr(a.startDate),
+                ...(typeof a.extended6Months === 'boolean' ? { extended6Months: a.extended6Months } : {}),
+                status: inferredStatus,
+                assignedLocations: Array.isArray(a.assignedLocations) ? a.assignedLocations : [],
+              };
+            })
           : [];
-        const activeId =
-          accounts.some((a) => a.id === g.activeAccountId)
-            ? String(g.activeAccountId)
-            : accounts[0]?.id || '';
+        const firstActive = accounts.find((a) => a.status === 'active') || accounts[0];
         out.push({
           groupIndex: i + 1,
-          groupName: String(g.groupName || defaultGroupNames[i]),
-          activeAccountId: activeId,
+          groupName: String(g.groupName || def.defaultName),
+          targetPlan: String(g.targetPlan || def.targetPlan),
+          activeAccountId: firstActive?.id || '',
           accounts,
         });
       } else {
         out.push({
           groupIndex: i + 1,
-          groupName: defaultGroupNames[i],
+          groupName: def.defaultName,
+          targetPlan: def.targetPlan,
           activeAccountId: '',
           accounts: [],
         });
@@ -211,42 +278,47 @@ export function normalizeTuyaGroups(rawValue: any, legacyKeyStartDate?: string |
     return out;
   }
 
-  // 2. แปลงจากรูปแบบเดิม (keys[0..2] หรือ single accessId)
+  // แปลงจากรูปแบบเดิม (keys[] หรือ single accessId)
   const legacyKeys: any[] = Array.isArray(rawValue?.keys)
     ? rawValue.keys
     : rawValue?.accessId
     ? [{ accessId: rawValue.accessId, accessSecret: rawValue.accessSecret }]
     : [];
 
-  return [0, 1, 2].map((i) => {
+  return DEFAULT_GROUP_CONFIGS.map((def, i) => {
     const k = legacyKeys[i];
     const accounts: TuyaAccountItem[] = [];
 
     if (k && (k.accessId || k.accessSecret)) {
       accounts.push({
-        id: createAccountId(i + 1, 'main'),
+        id: createAccountId(def.groupIndex, 'main'),
         label: String(k.label || ''),
         accessId: String(k.accessId || '').trim(),
         accessSecret: String(k.accessSecret || '').trim(),
         startDate: toDateInputStr(k.startDate) || (i === 0 ? toDateInputStr(legacyKeyStartDate) : ''),
         ...(typeof k.extended6Months === 'boolean' ? { extended6Months: k.extended6Months } : {}),
+        status: k.role === 'standby' ? 'standby' : 'active',
+        assignedLocations: [],
       });
     }
 
     if (k && (k.standbyAccessId || k.standbyAccessSecret)) {
       accounts.push({
-        id: createAccountId(i + 1, 'standby'),
+        id: createAccountId(def.groupIndex, 'standby'),
         label: String(k.standbyLabel || 'บัญชีสำรอง'),
         accessId: String(k.standbyAccessId || '').trim(),
         accessSecret: String(k.standbyAccessSecret || '').trim(),
         startDate: toDateInputStr(k.standbyStartDate),
         extended6Months: false,
+        status: 'standby',
+        assignedLocations: [],
       });
     }
 
     return {
-      groupIndex: i + 1,
-      groupName: defaultGroupNames[i],
+      groupIndex: def.groupIndex,
+      groupName: def.defaultName,
+      targetPlan: def.targetPlan,
       activeAccountId: accounts[0]?.id || '',
       accounts,
     };
@@ -255,45 +327,44 @@ export function normalizeTuyaGroups(rawValue: any, legacyKeyStartDate?: string |
 
 /**
  * สร้าง payload สำหรับบันทึกลง system_settings.tuya_api_keys
- * เก็บทั้ง `groups` (โครงสร้างใหม่) และ `keys` (เพื่อความเข้ากันได้ย้อนหลัง 100%)
+ * เก็บทั้ง `groups` (4 วง Multi-Active) และ `keys` (รายการคีย์ Active ทั้งหมดเพื่อความเข้ากันได้ย้อนหลัง 100%)
  */
 export function buildTuyaSettingsPayload(groups: TuyaDeviceGroup[]) {
-  const cleanedGroups: TuyaDeviceGroup[] = groups.slice(0, 3).map((g, i) => {
-    const accounts = (g.accounts || []).map((a, aIdx) => ({
-      id: a.id || createAccountId(i + 1, `a${aIdx + 1}`),
+  const cleanedGroups: TuyaDeviceGroup[] = DEFAULT_GROUP_CONFIGS.map((def, i) => {
+    const g = groups[i];
+    const accounts: TuyaAccountItem[] = (g?.accounts || []).map((a, aIdx) => ({
+      id: a.id || createAccountId(def.groupIndex, `a${aIdx + 1}`),
       label: (a.label || '').trim(),
       accessId: (a.accessId || '').trim(),
       accessSecret: (a.accessSecret || '').trim(),
       startDate: toDateInputStr(a.startDate),
       ...(typeof a.extended6Months === 'boolean' ? { extended6Months: a.extended6Months } : {}),
+      status: a.status === 'standby' ? 'standby' : 'active',
+      assignedLocations: Array.isArray(a.assignedLocations) ? a.assignedLocations.filter(Boolean) : [],
     }));
-    const validActive = accounts.find((a) => a.id === g.activeAccountId && a.accessId && a.accessSecret);
-    const fallbackActive = accounts.find((a) => a.accessId && a.accessSecret) || accounts[0];
+    const firstActive = accounts.find((a) => a.status === 'active' && a.accessId && a.accessSecret) || accounts[0];
     return {
-      groupIndex: i + 1,
-      groupName: (g.groupName || `วงที่ ${i + 1}`).trim(),
-      activeAccountId: validActive?.id || fallbackActive?.id || '',
+      groupIndex: def.groupIndex,
+      groupName: (g?.groupName || def.defaultName).trim(),
+      targetPlan: (g?.targetPlan || def.targetPlan).trim(),
+      activeAccountId: firstActive?.id || '',
       accounts,
     };
   });
 
-  const legacyKeys: TuyaKeyAccount[] = cleanedGroups.map((g, i) => {
-    const active = getActiveAccountForGroup(g);
-    const firstStandby = g.accounts.find(
-      (a) => a.id !== active?.id && a.accessId && a.accessSecret
-    );
-    return {
-      accessId: active?.accessId || '',
-      accessSecret: active?.accessSecret || '',
-      label: active?.label || g.groupName,
-      role: i === 2 && !active?.accessId ? 'standby' : 'active',
-      startDate: active?.startDate || '',
-      ...(typeof active?.extended6Months === 'boolean' ? { extended6Months: active.extended6Months } : {}),
-      standbyAccessId: firstStandby?.accessId || '',
-      standbyAccessSecret: firstStandby?.accessSecret || '',
-      standbyLabel: firstStandby?.label || '',
-      standbyStartDate: firstStandby?.startDate || '',
-    };
+  // รวมบัญชี Active ทั้งหมดจากทุกวงลงใน keys[] เพื่อให้ API เก่าที่อ่านแค่ .keys ทำงานได้ครบทุกบัญชี
+  const legacyKeys: TuyaKeyAccount[] = [];
+  cleanedGroups.forEach((g) => {
+    getActiveAccountsForGroup(g).forEach((acc) => {
+      legacyKeys.push({
+        accessId: acc.accessId,
+        accessSecret: acc.accessSecret,
+        label: acc.label || g.groupName,
+        role: 'active',
+        startDate: acc.startDate || '',
+        ...(typeof acc.extended6Months === 'boolean' ? { extended6Months: acc.extended6Months } : {}),
+      });
+    });
   });
 
   return {
