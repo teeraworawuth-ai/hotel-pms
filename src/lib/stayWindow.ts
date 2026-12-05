@@ -37,8 +37,8 @@ export function businessWindow(dateOffset: number, nowMs: number = Date.now()) {
   const y = biz.getUTCFullYear();
   const m = biz.getUTCMonth();
   const d = biz.getUTCDate() + dateOffset;
-  const start = new Date(Date.UTC(y, m, d, 6, 45, 0) - BKK);
-  const end = new Date(Date.UTC(y, m, d + 1, 6, 44, 59) - BKK);
+  const start = new Date(Date.UTC(y, m, d, 6, 45, 0, 0) - BKK);
+  const end = new Date(Date.UTC(y, m, d + 1, 6, 44, 59, 999) - BKK);
   const dateStr = new Date(Date.UTC(y, m, d)).toISOString().slice(0, 10); // YYYY-MM-DD ของวันธุรกิจ
   return { start, end, dateStr };
 }

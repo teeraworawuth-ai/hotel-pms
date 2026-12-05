@@ -56,7 +56,8 @@ export interface DetectedAnomalySession {
   logs: { ts: number; wattage: number }[];
 }
 
-export const ANOMALY_MIN_DURATION_MS = 15 * 60 * 1000; // ต้องเกิน 15 นาที (> 15 นาที)
+export const ANOMALY_MIN_DURATION_MINS = 15;           // ต้องเกิน 15 นาที (> 15 นาที -> ตั้งแต่ 16 นาทีขึ้นไป)
+export const ANOMALY_MIN_DURATION_MS = 15 * 60 * 1000; // อ้างอิงหน่วย ms
 export const ANOMALY_MAX_GAP_MS = 15 * 60 * 1000;      // ขาดช่วงเกิน 15 นาทีถือเป็นรอบใหม่
 export const ANOMALY_PEAK_WATTAGE_THRESHOLD = 15;      // ต้องมีช่วงกินไฟจริง > 15W อย่างน้อย 1 จุดในรอบนั้น
 
@@ -251,10 +252,12 @@ export function detectRoomAnomalySessions(params: {
 
   for (const s of rawSessions) {
     const durationMs = s.endTs - s.startTs;
+    const durationMinsExact = durationMs / 60_000;
+    const durationMins = Math.round(durationMinsExact);
     // เงื่อนไขเดียวกันทุกหน้า:
-    // 1) ต้องเกิน 15 นาที (> 15 นาที; <= 15 นาทีถือเป็นช่วงผ่อนผันปกติ)
+    // 1) ต้องเกิน 15 นาที (> 15 นาที คือ 16 นาทีขึ้นไป; ใช้ค่านาทีปัดเศษเพื่อป้องกันเสี้ยววินาทีของ cron เช่น 14.99 vs 15.01 น. ทำให้ผลแกว่ง)
     // 2) ต้องมีการใช้ไฟจริง > 15W อย่างน้อย 1 จุดในรอบ (ป้องกันมิเตอร์สแตนด์บายร้าง 1–5W ทั้งคืน)
-    if (durationMs <= ANOMALY_MIN_DURATION_MS) continue;
+    if (durationMins <= ANOMALY_MIN_DURATION_MINS) continue;
     if (s.maxW <= ANOMALY_PEAK_WATTAGE_THRESHOLD) continue;
 
     if (isAnomalySessionReviewed(roomId, s.startTs, s.endTs, reviews)) continue;
@@ -282,7 +285,6 @@ export function detectRoomAnomalySessions(params: {
       const diffHours = Math.max(0, (nowMs - lastLog.ts) / 3_600_000);
       kwh += (lastLog.wattage * diffHours) / 1000;
     }
-    const durationMinsExact = durationMs / 60_000;
     if (kwh === 0 && durationMinsExact > 0) {
       kwh = (avgW * (durationMinsExact / 60)) / 1000;
     }
@@ -294,7 +296,7 @@ export function detectRoomAnomalySessions(params: {
       startIso: s.startIso,
       endIso: s.endIso,
       durationMs,
-      durationMins: Math.round(durationMinsExact),
+      durationMins,
       isOngoing: s.isOngoing,
       avgW,
       maxW: s.maxW,

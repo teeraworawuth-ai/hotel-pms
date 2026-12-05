@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { supabase } from "@/lib/supabase";
+import { businessWindow } from "@/lib/stayWindow";
 
 interface AnomalyHistoryProps {
   dateOffset: number;
@@ -17,13 +18,7 @@ export default function AnomalyHistory({ dateOffset }: AnomalyHistoryProps) {
   const fetchHistory = async () => {
     setLoading(true);
     
-    const targetDate = new Date();
-    targetDate.setDate(targetDate.getDate() + dateOffset);
-    const startOfDay = new Date(targetDate.getFullYear(), targetDate.getMonth(), targetDate.getDate(), 6, 45, 0);
-    
-    const nextDate = new Date(targetDate);
-    nextDate.setDate(nextDate.getDate() + 1);
-    const endOfDay = new Date(nextDate.getFullYear(), nextDate.getMonth(), nextDate.getDate(), 6, 44, 59);
+    const { start: startOfDay, end: endOfDay } = businessWindow(dateOffset);
 
     const { data: reviewsData } = await supabase
       .from("anomaly_reviews")
