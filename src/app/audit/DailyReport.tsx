@@ -88,6 +88,19 @@ type RoomRow = {
 
 type BookingMeta = {
   cancelledAt?: string;
+  groupInfo?: {
+    groupId: string;
+    masterBookingId: string;
+    masterRoomId: string;
+    masterRoomNo: string;
+    rooms: {
+      bookingId: string;
+      roomId: string;
+      roomNo: string;
+      location?: string | null;
+      isMaster?: boolean;
+    }[];
+  };
   targetPrices?: {
     totalTargetPrice: number;
     dailyTargets?: Record<string, number>;
@@ -1341,6 +1354,8 @@ export default function DailyReport({
         });
 
         // 2. จ่ายล่วงหน้า, รับจอง, มัดจำกุญแจ, ค้างชำระ
+        // รวมยอดบวกลบภายในกลุ่มเดียวกัน (groupInfo.groupId) ก่อนคำนวณค้างชำระ/ล่วงหน้า/รับจอง
+        // เพื่อให้เงินจ่ายเกินของห้องหลักและยอดค้างของห้องลูกข่ายหักกลบกันเป็น 0 อัตโนมัติ ไม่กระทบยอดค้างชำระหรือยอดล่วงหน้าหลอก
         let advBF = 0,
           advAdd = 0,
           advUsed = 0;
@@ -1357,16 +1372,29 @@ export default function DailyReport({
         const heldRooms: HeldDepositRoomItem[] = [];
         const receivableItems: ReceivableRoomBreakdownItem[] = [];
 
+        type AccountingUnit = {
+          groupId: string | null;
+          masterBookingId: string | null;
+          members: {
+            b: BookingRow;
+            s: (typeof bookingSnapshotsMap)[string]["s"];
+            e: (typeof bookingSnapshotsMap)[string]["e"];
+            roomNo: string;
+            roomLoc: string;
+          }[];
+        };
+
+        const unitsByKey = new Map<string, AccountingUnit>();
+
         allBookings.forEach((b) => {
           if (!matchBooking(b)) return;
           const snap = bookingSnapshotsMap[b.id];
           if (!snap) return;
           const { s, e } = snap;
-          const balS = s.paid - s.placed - s.charges;
-          const balE = e.paid - e.placed - e.charges;
           const roomNo = roomMap[b.room_id]?.room_no || "-";
           const roomLoc = getBookingLoc(b);
 
+          // มัดจำกุญแจยังคงนับแยกตามห้องจริง (1 ห้อง = 1 กุญแจ)
           keyPlacedToday += e.placed - s.placed;
           keyActiveStart += s.active;
           keyActiveEnd += e.active;
@@ -1374,52 +1402,115 @@ export default function DailyReport({
             heldRooms.push({ bookingId: b.id, roomNo, guestName: b.guest_name || "ผู้เข้าพัก", amount: e.active });
           }
 
+          const gInfo = bookingMetaMap[b.id]?.groupInfo;
+          const unitKey = gInfo?.groupId ? `grp:${gInfo.groupId}` : `solo:${b.id}`;
+          let unit = unitsByKey.get(unitKey);
+          if (!unit) {
+            unit = {
+              groupId: gInfo?.groupId || null,
+              masterBookingId: gInfo?.masterBookingId || null,
+              members: [],
+            };
+            unitsByKey.set(unitKey, unit);
+          }
+          unit.members.push({ b, s, e, roomNo, roomLoc });
+        });
+
+        unitsByKey.forEach((unit) => {
+          const { members, groupId, masterBookingId } = unit;
+          if (members.length === 0) return;
+
+          const isGroup = Boolean(groupId && members.length > 1);
+          const sortedMembers = [...members].sort((a, b) => {
+            if (masterBookingId && a.b.id === masterBookingId) return -1;
+            if (masterBookingId && b.b.id === masterBookingId) return 1;
+            return a.roomNo.localeCompare(b.roomNo, undefined, { numeric: true });
+          });
+
+          // เลือกห้องหลัก (Anchor) สำหรับผูกยอดเครดิต/ค้างชำระสุทธิของกลุ่ม
+          const anchor =
+            sortedMembers.find((m) => masterBookingId && m.b.id === masterBookingId && m.e.inHouse) ||
+            sortedMembers.find((m) => m.e.inHouse) ||
+            sortedMembers.find((m) => masterBookingId && m.b.id === masterBookingId) ||
+            sortedMembers[0];
+
+          const groupRoomNos = sortedMembers.map((m) => m.roomNo);
+          const groupLabelSuffix = isGroup ? ` (กลุ่ม ${members.length} ห้อง: ${groupRoomNos.join(", ")})` : "";
+          const displayRoomNo = isGroup ? `${anchor.roomNo}👑` : anchor.roomNo;
+
+          // บวกลบยอดภายในกลุ่มเดียวกัน (Netting): ยอดจ่ายเกิน (+) กับยอดค้าง (-) หักกลบกันอัตโนมัติ
+          const balS = members.reduce((sum, m) => sum + (m.s.paid - m.s.placed - m.s.charges), 0);
+          const balE = members.reduce((sum, m) => sum + (m.e.paid - m.e.placed - m.e.charges), 0);
+          const chargesS = members.reduce((sum, m) => sum + m.s.charges, 0);
+          const chargesE = members.reduce((sum, m) => sum + m.e.charges, 0);
+          const placedS = members.reduce((sum, m) => sum + m.s.placed, 0);
+          const placedE = members.reduce((sum, m) => sum + m.e.placed, 0);
+          const paidE = members.reduce((sum, m) => sum + m.e.paid, 0);
+          const inHouseS = members.some((m) => m.s.inHouse);
+          const inHouseE = members.some((m) => m.e.inHouse);
+          const earliestCheckInStr =
+            sortedMembers
+              .map((m) => m.e.checkInDateStr || m.s.checkInDateStr)
+              .filter(Boolean)
+              .sort()[0] || "";
+
           // รีเซ็ตยอดค้างชำระเก่าจากช่วงทดลองระบบก่อนวันที่ 2026-11-24 ให้เป็น 0 เพื่อเริ่มนับระบบจริงตั้งแต่วันที่ 24 พ.ย. 2569
-          const isPreLaunchTestBooking = (e.checkInDateStr || s.checkInDateStr) < "2026-11-24";
+          const isPreLaunchTestBooking = members.every((m) => (m.e.checkInDateStr || m.s.checkInDateStr) < "2026-11-24");
           const bUnpaidStart = isPreLaunchTestBooking ? 0 : Math.max(0, -balS);
           const bUnpaidEnd = isPreLaunchTestBooking ? 0 : Math.max(0, -balE);
           arStart += bUnpaidStart;
           arEnd += bUnpaidEnd;
 
           if (bUnpaidStart >= 0.5 || bUnpaidEnd >= 0.5) {
-            const fullChargeItems: ReceivableChargeItem[] = [...e.chargeItems];
-            if (e.placed > 0) {
-              fullChargeItems.push({
-                label: "🔑 ค่ามัดจำกุญแจ (กันไว้ในลิ้นชัก)",
-                amount: e.placed,
-                isDeposit: true,
+            const fullChargeItems: ReceivableChargeItem[] = [];
+            const combinedPayments: ReceivablePaymentItem[] = [];
+            sortedMembers.forEach((m) => {
+              const prefix = isGroup ? `[ห้อง ${m.roomNo}] ` : "";
+              m.e.chargeItems.forEach((ci) => {
+                fullChargeItems.push({ ...ci, label: `${prefix}${ci.label}` });
               });
-            }
+              if (m.e.placed > 0) {
+                fullChargeItems.push({
+                  label: `${prefix}🔑 ค่ามัดจำกุญแจ (กันไว้ในลิ้นชัก)`,
+                  amount: m.e.placed,
+                  isDeposit: true,
+                });
+              }
+              m.e.paymentItems.forEach((pi) => {
+                combinedPayments.push({ ...pi, label: `${prefix}${pi.label}` });
+              });
+            });
             receivableItems.push({
-              bookingId: b.id,
-              roomNo,
-              location: roomLoc,
-              guestName: b.guest_name || "ไม่ระบุชื่อ",
-              guestPhone: b.guest_phone || undefined,
-              staffName: b.staff_name || undefined,
-              status: b.status,
-              checkInDateStr: e.checkInDateStr,
+              bookingId: anchor.b.id,
+              roomNo: displayRoomNo,
+              location: anchor.roomLoc,
+              guestName: `${anchor.b.guest_name || "ไม่ระบุชื่อ"}${groupLabelSuffix}`,
+              guestPhone: anchor.b.guest_phone || undefined,
+              staffName: anchor.b.staff_name || undefined,
+              status: anchor.b.status,
+              checkInDateStr: earliestCheckInStr,
               unpaidStart: bUnpaidStart,
               unpaidAddedToday: Math.max(0, bUnpaidEnd - bUnpaidStart),
               unpaidPaidToday: Math.max(0, bUnpaidStart - bUnpaidEnd),
               unpaidEnd: bUnpaidEnd,
-              totalCharges: e.charges,
-              depositPlaced: e.placed,
-              totalPaid: e.paid,
+              totalCharges: chargesE,
+              depositPlaced: placedE,
+              totalPaid: paidE,
               chargeItems: fullChargeItems,
-              paymentItems: e.paymentItems,
+              paymentItems: combinedPayments,
             });
           }
+
           const posS = Math.max(0, balS);
           const posE = Math.max(0, balE);
-          const rS = s.inHouse ? 0 : posS;
-          const rE = e.inHouse ? 0 : posE;
-          const aS = s.inHouse ? posS : 0;
-          const aE = e.inHouse ? posE : 0;
+          const rS = inHouseS ? 0 : posS;
+          const rE = inHouseE ? 0 : posE;
+          const aS = inHouseS ? posS : 0;
+          const aE = inHouseE ? posE : 0;
 
           let bResAdd = 0;
           let bResUsed = 0;
-          if (!e.inHouse) {
+          if (!inHouseE) {
             bResAdd = Math.max(0, rE - rS);
             bResUsed = Math.max(0, rS - rE);
           } else {
@@ -1428,11 +1519,11 @@ export default function DailyReport({
 
           let bAdvAdd = 0;
           let bAdvUsed = 0;
-          if (e.inHouse) {
-            if (!s.inHouse) {
+          if (inHouseE) {
+            if (!inHouseS) {
               bAdvAdd = aE;
             } else {
-              const consumption = Math.max(0, e.charges - s.charges + (e.placed - s.placed));
+              const consumption = Math.max(0, chargesE - chargesS + (placedE - placedS));
               bAdvUsed = Math.min(aS, consumption);
               bAdvAdd = aE - aS + bAdvUsed;
               if (bAdvAdd < 0) {
@@ -1447,18 +1538,18 @@ export default function DailyReport({
             resAdd += bResAdd;
             resUsed += bResUsed;
             resItems.push({
-              bookingId: b.id,
-              roomNo,
-              guestName: b.guest_name || "ลูกค้าจอง",
-              checkInDateStr: e.checkInDateStr,
+              bookingId: anchor.b.id,
+              roomNo: displayRoomNo,
+              guestName: `${anchor.b.guest_name || "ลูกค้าจอง"}${groupLabelSuffix}`,
+              checkInDateStr: earliestCheckInStr,
               broughtForward: rS,
               addedToday: bResAdd,
               usedToday: bResUsed,
               carriedForward: Math.max(0, rS + bResAdd - bResUsed),
-              note: e.inHouse
+              note: inHouseE
                 ? "เช็คอินเข้าพักวันนี้ (ดึงเงินจองมาใช้)"
-                : e.checkInDateStr
-                ? `กำหนดเข้าพัก ${e.checkInDateStr}`
+                : earliestCheckInStr
+                ? `กำหนดเข้าพัก ${earliestCheckInStr}`
                 : "รอเช็คอิน",
             });
           }
@@ -1467,16 +1558,17 @@ export default function DailyReport({
             advBF += aS;
             advAdd += bAdvAdd;
             advUsed += bAdvUsed;
-            const chargeToday = e.charges - s.charges;
+            const chargeToday = chargesE - chargesS;
             const noteParts: string[] = [];
+            if (isGroup) noteParts.push(`กลุ่ม ${members.length} ห้อง (${groupRoomNos.join(", ")})`);
             if (chargeToday > 0) noteParts.push(`ค่าใช้จ่ายวันนี้ ฿${chargeToday.toLocaleString()}`);
-            if (e.placed - s.placed > 0) noteParts.push(`กันมัดจำกุญแจ ฿${(e.placed - s.placed).toLocaleString()}`);
-            if (!s.inHouse) noteParts.push("เช็คอินวันนี้");
+            if (placedE - placedS > 0) noteParts.push(`กันมัดจำกุญแจ ฿${(placedE - placedS).toLocaleString()}`);
+            if (!inHouseS) noteParts.push("เช็คอินวันนี้");
             advItems.push({
-              bookingId: b.id,
-              roomNo,
-              guestName: b.guest_name || "ผู้เข้าพัก",
-              checkInDateStr: e.checkInDateStr,
+              bookingId: anchor.b.id,
+              roomNo: displayRoomNo,
+              guestName: anchor.b.guest_name || "ผู้เข้าพัก",
+              checkInDateStr: earliestCheckInStr,
               broughtForward: aS,
               addedToday: bAdvAdd,
               usedToday: bAdvUsed,
@@ -1832,6 +1924,13 @@ export default function DailyReport({
         txsIn0645Window.forEach((tx) => {
           if (!tx.category.includes("(Voided)") && tx.booking_id && bookingMap[tx.booking_id] && matchBooking(bookingMap[tx.booking_id])) {
             activeBookingIdsToday.add(tx.booking_id);
+          }
+        });
+        [...resItems, ...advItems].forEach((it) => {
+          if (it.addedToday - it.usedToday === 0) return;
+          const b = bookingMap[it.bookingId];
+          if (b && b.status !== "reserved" && b.status !== "cancelled" && matchBooking(b)) {
+            activeBookingIdsToday.add(it.bookingId);
           }
         });
         // รวมรายการห้องที่มีประวัติการแก้ไข/ลบในรายงานวันนี้ด้วย เพื่อคงแถวที่ถูกลบยอดเป็น 0 ให้แสดงรอยขีดฆ่าสีจางและ (ชื่อผู้แก้ไข) บนรายงานเสมอ
