@@ -507,50 +507,76 @@ export async function GET(request: Request) {
       (e) => PERMISSION_ERROR_CODES.has(Number(e.code)) || String(e.msg || '').toLowerCase().includes('permission')
     );
 
-    // บันทึกโควตาแยกตามแต่ละบัญชี (เก็บทั้งกรณีสำเร็จและกรณีมี error เพื่อความแม่นยำ)
+    // บันทึกโควตาแยกตามแต่ละบัญชีเป็นแหล่งความจริงหลัก (Single Source of Truth) แล้วซิงค์ยอดรวมไปยัง tuya_api_quota ให้ตรงกันเสมอ
     const updateQuotas = async () => {
       if (apiCallsMade <= 0) return;
       const now = new Date();
       const globalQuotaRaw = getSetting('tuya_api_quota');
       const defaultResetIso = globalQuotaRaw?.last_reset_date || now.toISOString();
 
-      // 1) โควตารวม (backward-compatible)
-      if (globalQuotaRaw && typeof globalQuotaRaw === 'object') {
-        const quota = { ...globalQuotaRaw };
-        const lastReset = new Date(quota.last_reset_date || now.toISOString());
-        const daysSinceReset = (now.getTime() - lastReset.getTime()) / (1000 * 3600 * 24);
-        if (daysSinceReset >= 30) {
-          quota.calls_used_this_month = apiCallsMade;
-          quota.last_reset_date = now.toISOString();
-        } else {
-          quota.calls_used_this_month = (Number(quota.calls_used_this_month) || 0) + apiCallsMade;
-        }
-        await supabase.from('system_settings').update({ value: quota }).eq('key', 'tuya_api_quota');
-      }
+      // แผนที่วันเริ่มบัญชี เพื่อกำหนดวันตัดรอบเริ่มต้นแยกตามแต่ละบัญชี (เช่น บัญชี 1 วันที่ 13 / บัญชี 2 วันที่ 25)
+      const startDateByAccessId = new Map<string, string>();
+      const activePrimaryAccessIds = new Set<string>();
+      normalizedGroups.forEach((grp) => {
+        grp.accounts.forEach((acc) => {
+          if (acc.accessId && acc.startDate) {
+            startDateByAccessId.set(acc.accessId, acc.startDate);
+          }
+          if (acc.accessId && acc.status !== 'standby') {
+            activePrimaryAccessIds.add(acc.accessId);
+          }
+        });
+      });
 
-      // 2) โควตาแยกรายบัญชี (tuya_api_quota_by_account)
+      const computeCycleAnchor = (dayOfMonth: number): Date => {
+        const clampedDay = Math.max(1, Math.min(31, dayOfMonth));
+        const y = now.getFullYear();
+        const m = now.getMonth();
+        const maxDayThisMonth = new Date(y, m + 1, 0).getDate();
+        const thisMonthAnchor = new Date(y, m, Math.min(clampedDay, maxDayThisMonth), 0, 0, 0, 0);
+        if (now.getTime() >= thisMonthAnchor.getTime()) return thisMonthAnchor;
+        const prevMonthMax = new Date(y, m, 0).getDate();
+        return new Date(y, m - 1, Math.min(clampedDay, prevMonthMax), 0, 0, 0, 0);
+      };
+
+      const nextCalendarMonth = (d: Date): Date => {
+        const y = d.getFullYear();
+        const m = d.getMonth() + 1;
+        const maxDay = new Date(y, m + 1, 0).getDate();
+        return new Date(y, m, Math.min(d.getDate(), maxDay), 0, 0, 0, 0);
+      };
+
+      // 1) โควตาแยกรายบัญชี (tuya_api_quota_by_account)
       const prevByAccRaw = getSetting('tuya_api_quota_by_account');
       const byAcc: TuyaQuotaByAccountMap =
         prevByAccRaw && typeof prevByAccRaw === 'object' ? { ...prevByAccRaw } : {};
 
       Object.entries(apiCallsByAccessId).forEach(([accId, count]) => {
         if (!accId || count <= 0) return;
-        const curr = byAcc[accId] || {
-          calls_used_this_month: 0,
-          last_reset_date: defaultResetIso,
-        };
-        const lastReset = new Date(curr.last_reset_date || defaultResetIso);
-        const daysSinceReset = (now.getTime() - lastReset.getTime()) / (1000 * 3600 * 24);
-        if (daysSinceReset >= 30) {
+        const existing = byAcc[accId];
+        let baseResetIso = existing?.last_reset_date;
+        if (!baseResetIso) {
+          const accStart = startDateByAccessId.get(accId);
+          if (accStart && /^\d{4}-\d{2}-\d{2}$/.test(accStart)) {
+            const dayNum = Number(accStart.slice(8, 10));
+            baseResetIso = computeCycleAnchor(dayNum).toISOString();
+          } else {
+            baseResetIso = defaultResetIso;
+          }
+        }
+        const lastReset = new Date(baseResetIso);
+        const nextReset = nextCalendarMonth(lastReset);
+        if (now.getTime() >= nextReset.getTime()) {
+          const freshAnchor = computeCycleAnchor(lastReset.getDate());
           byAcc[accId] = {
             calls_used_this_month: count,
-            last_reset_date: now.toISOString(),
+            last_reset_date: freshAnchor.toISOString(),
             last_call_at: checkedAtIso,
           };
         } else {
           byAcc[accId] = {
-            calls_used_this_month: (Number(curr.calls_used_this_month) || 0) + count,
-            last_reset_date: curr.last_reset_date || defaultResetIso,
+            calls_used_this_month: (Number(existing?.calls_used_this_month) || 0) + count,
+            last_reset_date: baseResetIso,
             last_call_at: checkedAtIso,
           };
         }
@@ -558,6 +584,26 @@ export async function GET(request: Request) {
 
       await supabase.from('system_settings').upsert(
         { key: 'tuya_api_quota_by_account', value: byAcc },
+        { onConflict: 'key' }
+      );
+
+      // 2) ซิงค์โควตารวม (tuya_api_quota) ให้เท่ากับผลรวมของทุกบัญชี Active เสมอ เพื่อไม่ให้ตัวเลขขัดแย้งกัน
+      const activeIdsToSum =
+        activePrimaryAccessIds.size > 0
+          ? Array.from(activePrimaryAccessIds)
+          : Object.keys(byAcc);
+      const syncedTotalUsed = activeIdsToSum.reduce(
+        (sum, id) => sum + (Number(byAcc[id]?.calls_used_this_month) || 0),
+        0
+      );
+
+      const updatedGlobal = {
+        ...(globalQuotaRaw && typeof globalQuotaRaw === 'object' ? globalQuotaRaw : {}),
+        calls_used_this_month: syncedTotalUsed,
+        last_reset_date: defaultResetIso,
+      };
+      await supabase.from('system_settings').upsert(
+        { key: 'tuya_api_quota', value: updatedGlobal },
         { onConflict: 'key' }
       );
     };

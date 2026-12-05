@@ -68,8 +68,10 @@ export default function TuyaQuotaWidget({ refreshKey = 0 }: { refreshKey?: numbe
   const [locationsOrder, setLocationsOrder] = useState<string[]>([]);
   const [rooms, setRooms] = useState<MeteredRoom[]>([]);
   const [loading, setLoading] = useState(true);
-  const [isEditingReset, setIsEditingReset] = useState(false);
-  const [resetDay, setResetDay] = useState(18);
+  const [editingAccId, setEditingAccId] = useState<string | null>(null);
+  const [editAccCalls, setEditAccCalls] = useState<string>('0');
+  const [editAccResetDay, setEditAccResetDay] = useState<string>('1');
+  const [savingAccQuota, setSavingAccQuota] = useState(false);
 
   const fetchQuota = async () => {
     setLoading(true);
@@ -105,8 +107,6 @@ export default function TuyaQuotaWidget({ refreshKey = 0 }: { refreshKey?: numbe
 
     if (quotaRow) {
       setQuota(quotaRow);
-      const lastResetDate = new Date(quotaRow.last_reset_date || new Date().toISOString());
-      setResetDay(lastResetDate.getDate());
     }
     if (quotaByAccRow && typeof quotaByAccRow === 'object') {
       setQuotaByAccount(quotaByAccRow as TuyaQuotaByAccountMap);
@@ -127,20 +127,79 @@ export default function TuyaQuotaWidget({ refreshKey = 0 }: { refreshKey?: numbe
     return () => clearInterval(intv);
   }, [refreshKey]);
 
-  const handleSaveResetDay = async () => {
-    if (!quota) return;
-    setIsEditingReset(false);
-    const now = new Date();
-    const newResetDate = new Date(now.getFullYear(), now.getMonth(), resetDay, 0, 0, 0);
-    if (now.getDate() < resetDay) {
-      newResetDate.setMonth(newResetDate.getMonth() - 1);
+  const getAccountResetDay = (accessId: string, startDate?: string): number => {
+    const entry = quotaByAccount[accessId];
+    if (entry?.last_reset_date) {
+      const dt = new Date(entry.last_reset_date);
+      if (!Number.isNaN(dt.getTime())) return dt.getDate();
     }
-    const newQuota = {
-      ...quota,
-      last_reset_date: newResetDate.toISOString(),
-    };
-    await supabase.from('system_settings').update({ value: newQuota }).eq('key', 'tuya_api_quota');
-    setQuota(newQuota);
+    if (startDate && /^\d{4}-\d{2}-\d{2}$/.test(startDate)) {
+      return Number(startDate.slice(8, 10)) || 1;
+    }
+    if (quota?.last_reset_date) {
+      const dt = new Date(quota.last_reset_date);
+      if (!Number.isNaN(dt.getTime())) return dt.getDate();
+    }
+    return 1;
+  };
+
+  const openEditAccountQuota = (accessId: string, startDate?: string) => {
+    const currCalls = Number(quotaByAccount[accessId]?.calls_used_this_month || 0);
+    const currDay = getAccountResetDay(accessId, startDate);
+    setEditingAccId(accessId);
+    setEditAccCalls(String(currCalls));
+    setEditAccResetDay(String(currDay));
+  };
+
+  const handleSaveAccountQuota = async (accessId: string) => {
+    const parsedCalls = Math.max(0, Math.round(Number(editAccCalls) || 0));
+    const parsedDay = Math.max(1, Math.min(31, Math.round(Number(editAccResetDay) || 1)));
+    setSavingAccQuota(true);
+    try {
+      const now = new Date();
+      const maxThisMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
+      let anchor = new Date(now.getFullYear(), now.getMonth(), Math.min(parsedDay, maxThisMonth), 0, 0, 0, 0);
+      if (now.getTime() < anchor.getTime()) {
+        const maxPrevMonth = new Date(now.getFullYear(), now.getMonth(), 0).getDate();
+        anchor = new Date(now.getFullYear(), now.getMonth() - 1, Math.min(parsedDay, maxPrevMonth), 0, 0, 0, 0);
+      }
+
+      const nextByAcc: TuyaQuotaByAccountMap = {
+        ...quotaByAccount,
+        [accessId]: {
+          ...(quotaByAccount[accessId] || {}),
+          calls_used_this_month: parsedCalls,
+          last_reset_date: anchor.toISOString(),
+          last_call_at: quotaByAccount[accessId]?.last_call_at || now.toISOString(),
+        },
+      };
+
+      const activeAccountsList = groups.flatMap((g) => getActiveAccountsForGroup(g));
+      const newGlobalSum = activeAccountsList.reduce(
+        (sum, acc) => sum + (Number(nextByAcc[acc.accessId]?.calls_used_this_month) || 0),
+        0
+      );
+
+      const nextGlobalQuota = {
+        ...(quota && typeof quota === 'object' ? quota : {}),
+        calls_used_this_month: newGlobalSum,
+      };
+
+      await Promise.all([
+        supabase
+          .from('system_settings')
+          .upsert({ key: 'tuya_api_quota_by_account', value: nextByAcc }, { onConflict: 'key' }),
+        supabase
+          .from('system_settings')
+          .upsert({ key: 'tuya_api_quota', value: nextGlobalQuota }, { onConflict: 'key' }),
+      ]);
+
+      setQuotaByAccount(nextByAcc);
+      setQuota(nextGlobalQuota);
+      setEditingAccId(null);
+    } finally {
+      setSavingAccQuota(false);
+    }
   };
 
   const isRoomOnline = (room: MeteredRoom): boolean | null => {
@@ -260,7 +319,15 @@ export default function TuyaQuotaWidget({ refreshKey = 0 }: { refreshKey?: numbe
   const allActiveAccounts = groups.flatMap((g) => getActiveAccountsForGroup(g));
   const allStandbyAccounts = groups.flatMap((g) => getStandbyAccountsForGroup(g));
   const totalActiveCapacity = allActiveAccounts.length * TUYA_MAX_DEVICES_PER_ACCOUNT;
-  const totalGlobalUsed = Number(quota?.calls_used_this_month) || 0;
+  const hasPerAccountQuota = allActiveAccounts.some(
+    (acc) => acc.accessId && quotaByAccount[acc.accessId] !== undefined
+  );
+  const totalGlobalUsed = hasPerAccountQuota
+    ? allActiveAccounts.reduce(
+        (sum, acc) => sum + (Number(quotaByAccount[acc.accessId]?.calls_used_this_month) || 0),
+        0
+      )
+    : Number(quota?.calls_used_this_month) || 0;
   const totalGlobalQuota = Math.max(1, allActiveAccounts.length) * TUYA_MONTHLY_QUOTA_PER_ACCOUNT;
   const globalQuotaPct = Math.min(100, (totalGlobalUsed / totalGlobalQuota) * 100);
 
@@ -541,24 +608,85 @@ export default function TuyaQuotaWidget({ refreshKey = 0 }: { refreshKey?: numbe
                           </div>
 
                           <div className="bg-slate-50 rounded-lg p-2 border border-slate-100 space-y-1">
-                            <div className="flex justify-between text-[11px]">
-                              <span className="text-slate-500 font-semibold">⚡ โควตา API บัญชีนี้</span>
+                            <div className="flex justify-between items-center gap-1 text-[11px]">
+                              <span className="text-slate-500 font-semibold flex items-center gap-1">
+                                ⚡ โควตา API บัญชีนี้
+                                {editingAccId !== acc.accessId && (
+                                  <button
+                                    type="button"
+                                    onClick={() => openEditAccountQuota(acc.accessId, acc.startDate)}
+                                    className="text-[9px] font-bold text-indigo-600 hover:text-indigo-800 underline decoration-dotted ml-0.5"
+                                    title="ปรับเทียบยอดเรียก API จริงและวันตัดรอบบิลของบัญชีนี้"
+                                  >
+                                    ✏️ ปรับเทียบ
+                                  </button>
+                                )}
+                              </span>
                               <span className="font-black text-slate-800">
                                 {accUsed.toLocaleString()}/{TUYA_MONTHLY_QUOTA_PER_ACCOUNT.toLocaleString()}
                               </span>
                             </div>
-                            <div className="w-full bg-slate-200 rounded-full h-1.5 overflow-hidden">
-                              <div
-                                className={`h-1.5 rounded-full ${
-                                  accQuotaPct >= 85 ? 'bg-rose-500' : accQuotaPct >= 65 ? 'bg-amber-500' : 'bg-blue-500'
-                                }`}
-                                style={{ width: `${accQuotaPct}%` }}
-                              />
-                            </div>
-                            <div className="flex justify-between text-[10px] text-slate-500">
-                              <span>ใช้ไป {accQuotaPct.toFixed(1)}%</span>
-                              <span>พอใช้อีก ~{Math.min(99, estDaysLeftQuota)} วัน</span>
-                            </div>
+                            {editingAccId === acc.accessId ? (
+                              <div className="bg-white rounded-md border border-indigo-200 p-1.5 space-y-1.5 text-[10px]">
+                                <div className="grid grid-cols-2 gap-1.5">
+                                  <label className="space-y-0.5">
+                                    <span className="text-slate-500 font-semibold block">ใช้ไปแล้ว (ครั้ง)</span>
+                                    <input
+                                      type="number"
+                                      min="0"
+                                      value={editAccCalls}
+                                      onChange={(e) => setEditAccCalls(e.target.value)}
+                                      className="w-full px-1.5 py-0.5 border border-slate-300 rounded text-[11px] font-bold text-slate-800"
+                                    />
+                                  </label>
+                                  <label className="space-y-0.5">
+                                    <span className="text-slate-500 font-semibold block">ตัดรอบทุกวันที่</span>
+                                    <input
+                                      type="number"
+                                      min="1"
+                                      max="31"
+                                      value={editAccResetDay}
+                                      onChange={(e) => setEditAccResetDay(e.target.value)}
+                                      className="w-full px-1.5 py-0.5 border border-slate-300 rounded text-[11px] font-bold text-slate-800"
+                                    />
+                                  </label>
+                                </div>
+                                <div className="flex justify-end gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingAccId(null)}
+                                    className="px-2 py-0.5 rounded bg-slate-100 hover:bg-slate-200 text-slate-600 font-bold"
+                                  >
+                                    ยกเลิก
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={savingAccQuota}
+                                    onClick={() => handleSaveAccountQuota(acc.accessId)}
+                                    className="px-2 py-0.5 rounded bg-indigo-600 hover:bg-indigo-700 text-white font-bold disabled:opacity-50"
+                                  >
+                                    {savingAccQuota ? 'กำลังบันทึก...' : 'บันทึก'}
+                                  </button>
+                                </div>
+                              </div>
+                            ) : (
+                              <>
+                                <div className="w-full bg-slate-200 rounded-full h-1.5 overflow-hidden">
+                                  <div
+                                    className={`h-1.5 rounded-full ${
+                                      accQuotaPct >= 85 ? 'bg-rose-500' : accQuotaPct >= 65 ? 'bg-amber-500' : 'bg-blue-500'
+                                    }`}
+                                    style={{ width: `${accQuotaPct}%` }}
+                                  />
+                                </div>
+                                <div className="flex justify-between text-[10px] text-slate-500 gap-1">
+                                  <span>
+                                    ใช้ไป {accQuotaPct.toFixed(1)}% • ตัดรอบวันที่ {getAccountResetDay(acc.accessId, acc.startDate)}
+                                  </span>
+                                  <span>พอใช้อีก ~{Math.min(99, estDaysLeftQuota)} วัน</span>
+                                </div>
+                              </>
+                            )}
                           </div>
                         </div>
 
@@ -661,44 +789,33 @@ export default function TuyaQuotaWidget({ refreshKey = 0 }: { refreshKey?: numbe
         </div>
       )}
 
-      {/* Global Monthly Quota Summary */}
-      {quota && (
+      {/* Global Monthly Quota Summary (คำนวณตรงจากผลรวมทุกบัญชี Active ด้านบนเสมอ) */}
+      {(quota || hasPerAccountQuota) && (
         <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-100">
           <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
             <div className="flex items-center gap-2 text-xs font-bold text-slate-700">
               <span>⚡ สรุปการเรียก API สะสมเดือนนี้ (รวมทุกบัญชี Active: {allActiveAccounts.length} บัญชี)</span>
             </div>
-
-            {isEditingReset ? (
-              <div className="flex items-center gap-1">
-                <span className="text-[11px] text-slate-500">รีเซ็ตทุกวันที่:</span>
-                <input
-                  type="number"
-                  min="1"
-                  max="31"
-                  value={resetDay}
-                  onChange={(e) => setResetDay(Number(e.target.value))}
-                  className="w-12 h-6 text-xs text-center border rounded"
-                />
-                <button
-                  onClick={handleSaveResetDay}
-                  className="text-[11px] bg-blue-500 text-white px-2 py-0.5 rounded font-bold"
-                >
-                  Save
-                </button>
-              </div>
-            ) : (
-              <button
-                type="button"
-                className="text-[11px] text-slate-400 hover:text-slate-600 underline decoration-dotted"
-                onClick={() => setIsEditingReset(true)}
-              >
-                (รอบบิลตัดทุกวันที่ {resetDay})
-              </button>
-            )}
+            <span className="text-[11px] text-slate-400">
+              (ตัดรอบแยกตามแต่ละบัญชี • กด &quot;✏️ ปรับเทียบ&quot; ที่การ์ดบัญชีด้านบนได้)
+            </span>
           </div>
-          <div className="flex justify-between text-xs mb-1 font-medium">
-            <span className="text-slate-500">ใช้รวมแล้ว: {totalGlobalUsed.toLocaleString()} ครั้ง</span>
+          <div className="flex flex-wrap justify-between items-baseline gap-2 text-xs mb-1.5 font-medium">
+            <span className="text-slate-600">
+              ใช้รวมแล้ว: <strong className="text-slate-900">{totalGlobalUsed.toLocaleString()} ครั้ง</strong>
+              {allActiveAccounts.length > 0 && hasPerAccountQuota && (
+                <span className="text-[11px] text-slate-400 ml-1.5">
+                  (
+                  {allActiveAccounts
+                    .map((acc, idx) => {
+                      const u = Number(quotaByAccount[acc.accessId]?.calls_used_this_month) || 0;
+                      return `บัญชี ${idx + 1}: ${u.toLocaleString()}`;
+                    })
+                    .join(' + ')}
+                  )
+                </span>
+              )}
+            </span>
             <span className="text-emerald-700 font-bold">
               เพดานรวม {totalGlobalQuota.toLocaleString()} ครั้ง/เดือน ({allActiveAccounts.length} × 53,909)
             </span>
