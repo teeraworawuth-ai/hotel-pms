@@ -146,6 +146,7 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
   } | null>(null);
   // จองแล้ว/เข้าพักแล้ว: ล็อกข้อมูลลูกค้าและราคา เว้นแต่ Admin/Manager ปลดล็อกด้วย PIN ทุกครั้ง
   const isExistingBooking = room.status === 'occupied' || room.status === 'reserved';
+  const isDirtyTodayReserveOnly = dateOffset === 0 && (room.status === 'dirty' || room.status === 'cleaning');
   const isBookingLocked = isExistingBooking && !extrasManagerUnlocked;
     const [nights, setNights] = useState<number | ''>(() => {
     if (room.status === 'reserved' || room.status === 'occupied') {
@@ -157,7 +158,7 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
         if (n > 0) return n;
       }
     }
-    if (dateOffset === 0) {
+    if (dateOffset === 0 && room.status !== 'dirty' && room.status !== 'cleaning') {
       const h = getNow().getHours();
       if (h >= 0 && h < 7) return 0; // Late night defaults to 0 nights (checkout today noon)
     }
@@ -166,6 +167,19 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
   const [hours, setHours] = useState<number | ''>(3);
   const [extendHours, setExtendHours] = useState<number | ''>(1);
   const [extendNights, setExtendNights] = useState<number | ''>(1);
+  const [extendWholeGroup, setExtendWholeGroup] = useState<boolean>(true);
+  const [nextBookingLimit, setNextBookingLimit] = useState<{
+    maxNights: number;
+    roomNo: string;
+    guestName: string | null;
+    checkInTime: string;
+  } | null>(null);
+  const [maxExtendLimit, setMaxExtendLimit] = useState<{
+    maxNights: number;
+    roomNo: string;
+    guestName: string | null;
+    checkInTime: string;
+  } | null>(null);
   const [activeTab, setActiveTab] = useState<'overnight' | 'short_stay'>('overnight');
   
   // Rate Plan State
@@ -531,7 +545,11 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
 
   const handleNightsChange = (delta: number) => {
     const current = Number(nights) || 0;
-    const nextVal = Math.max(dateOffset === 0 ? 0 : 1, current + delta);
+    const minNights = (dateOffset === 0 && !isDirtyTodayReserveOnly) ? 0 : 1;
+    let nextVal = Math.max(minNights, current + delta);
+    if (delta > 0 && nextBookingLimit !== null) {
+      nextVal = Math.min(nextVal, Math.max(minNights, nextBookingLimit.maxNights));
+    }
     setNights(nextVal);
   };
 
@@ -1056,6 +1074,131 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
     : 0;
   const groupSubRoomsTotal = groupSubRoomsRoomTotal + groupSubRoomsDepositTotal;
   const activeGroupInfo: GroupBookingInfo | null = bookingMeta?.groupInfo || room.group_info || null;
+  const activeOccupiedGroupRooms = activeGroupInfo
+    ? activeGroupInfo.rooms.filter(gr => {
+        if (gr.roomId === room.id) return room.status === 'occupied';
+        const rObj = allRooms.find(ar => ar.id === gr.roomId);
+        return rObj ? rObj.status === 'occupied' : true;
+      })
+    : [];
+  const subRoomIdsKey = groupSubRooms.map(sr => sr.roomId).join(',');
+  const groupRoomIdsKey = activeOccupiedGroupRooms.map(gr => gr.roomId).join(',');
+
+  // ตรวจสอบคิวจองถัดไปเพื่อล็อกปุ่ม "+" จำนวนคืนไม่ให้ชนคิวจองล่วงหน้า (รวมห้องร่วมกลุ่มด้วย)
+  useEffect(() => {
+    let cancelled = false;
+    const loadNextLimit = async () => {
+      if (activeTab !== 'overnight' || dateOffset < 0) {
+        if (!cancelled) setNextBookingLimit(null);
+        return;
+      }
+      const roomEntries: { id: string; roomNo: string }[] = [
+        { id: room.id, roomNo: room.room_no },
+        ...(!isExistingBooking ? groupSubRooms.map(sr => ({ id: sr.roomId, roomNo: sr.roomNo })) : []),
+      ];
+      const roomNoMap = new Map(roomEntries.map(r => [r.id, r.roomNo]));
+      const baseDate = (isExistingBooking && room.check_in_time)
+        ? new Date(room.check_in_time)
+        : new Date(`${displayDateStr}T12:00:00`);
+      if (isExistingBooking && room.check_in_time && (baseDate.getHours() < 6 || (baseDate.getHours() === 6 && baseDate.getMinutes() < 45))) {
+        baseDate.setDate(baseDate.getDate() - 1);
+      }
+      const baseDayStart = new Date(baseDate.getFullYear(), baseDate.getMonth(), baseDate.getDate(), 0, 0, 0, 0);
+
+      const { data: futureRows, error } = await supabase
+        .from('bookings')
+        .select('id, room_id, guest_name, check_in_time, check_out_time, status')
+        .in('room_id', roomEntries.map(r => r.id))
+        .in('status', ['reserved', 'checked_in'])
+        .gte('check_in_time', baseDayStart.toISOString())
+        .order('check_in_time', { ascending: true });
+
+      if (cancelled || error) return;
+      const excludeId = room.booking_id || null;
+      const existingCheckInMs = (isExistingBooking && room.check_in_time) ? new Date(room.check_in_time).getTime() : baseDayStart.getTime();
+      let best: { maxNights: number; roomNo: string; guestName: string | null; checkInTime: string } | null = null;
+
+      for (const b of futureRows || []) {
+        if (excludeId && b.id === excludeId) continue;
+        const bIn = new Date(b.check_in_time);
+        if (bIn.getTime() <= existingCheckInMs) continue;
+        const bInDayStart = new Date(bIn.getFullYear(), bIn.getMonth(), bIn.getDate(), 0, 0, 0, 0);
+        let diffDays = Math.round((bInDayStart.getTime() - baseDayStart.getTime()) / (1000 * 60 * 60 * 24));
+        const candidateCheckout = new Date(baseDayStart);
+        candidateCheckout.setDate(candidateCheckout.getDate() + diffDays);
+        candidateCheckout.setHours(12, 0, 0, 0);
+        if (candidateCheckout.getTime() > bIn.getTime()) {
+          diffDays -= 1;
+        }
+        const allowed = Math.max(0, diffDays);
+        if (!best || allowed < best.maxNights) {
+          best = {
+            maxNights: allowed,
+            roomNo: roomNoMap.get(b.room_id) || room.room_no,
+            guestName: b.guest_name || null,
+            checkInTime: b.check_in_time,
+          };
+        }
+      }
+      if (!cancelled) setNextBookingLimit(best);
+    };
+    loadNextLimit();
+    return () => { cancelled = true; };
+  }, [room.id, room.room_no, room.booking_id, room.check_in_time, isExistingBooking, displayDateStr, dateOffset, activeTab, subRoomIdsKey]);
+
+  // ตรวจสอบคิวจองถัดไปสำหรับการกด "ต่อเวลาพัก (+คืน)" (ทั้งห้องเดี่ยวและทั้งกลุ่ม)
+  useEffect(() => {
+    let cancelled = false;
+    const loadExtendLimit = async () => {
+      if (room.status !== 'occupied' || room.stay_type === 'short_stay' || !room.check_out_time || !room.booking_id) {
+        if (!cancelled) setMaxExtendLimit(null);
+        return;
+      }
+      const useGroup = extendWholeGroup && activeOccupiedGroupRooms.length > 1;
+      const targets = useGroup
+        ? activeOccupiedGroupRooms.map(gr => ({ roomId: gr.roomId, roomNo: gr.roomNo, bookingId: gr.bookingId }))
+        : [{ roomId: room.id, roomNo: room.room_no, bookingId: room.booking_id }];
+      const excludeBookingIds = new Set(targets.map(t => t.bookingId));
+      const roomNoMap = new Map(targets.map(t => [t.roomId, t.roomNo]));
+      const coDate = new Date(room.check_out_time);
+      const coDayStart = new Date(coDate.getFullYear(), coDate.getMonth(), coDate.getDate(), 0, 0, 0, 0);
+
+      const { data: futureRows, error } = await supabase
+        .from('bookings')
+        .select('id, room_id, guest_name, check_in_time, status')
+        .in('room_id', targets.map(t => t.roomId))
+        .in('status', ['reserved', 'checked_in'])
+        .gte('check_in_time', coDate.toISOString())
+        .order('check_in_time', { ascending: true });
+
+      if (cancelled || error) return;
+      let best: { maxNights: number; roomNo: string; guestName: string | null; checkInTime: string } | null = null;
+      for (const b of futureRows || []) {
+        if (excludeBookingIds.has(b.id)) continue;
+        const bIn = new Date(b.check_in_time);
+        const bInDayStart = new Date(bIn.getFullYear(), bIn.getMonth(), bIn.getDate(), 0, 0, 0, 0);
+        let diffDays = Math.round((bInDayStart.getTime() - coDayStart.getTime()) / (1000 * 60 * 60 * 24));
+        const candidateCheckout = new Date(coDayStart);
+        candidateCheckout.setDate(candidateCheckout.getDate() + diffDays);
+        candidateCheckout.setHours(12, 0, 0, 0);
+        if (candidateCheckout.getTime() > bIn.getTime()) {
+          diffDays -= 1;
+        }
+        const allowed = Math.max(0, diffDays);
+        if (!best || allowed < best.maxNights) {
+          best = {
+            maxNights: allowed,
+            roomNo: roomNoMap.get(b.room_id) || room.room_no,
+            guestName: b.guest_name || null,
+            checkInTime: b.check_in_time,
+          };
+        }
+      }
+      if (!cancelled) setMaxExtendLimit(best);
+    };
+    loadExtendLimit();
+    return () => { cancelled = true; };
+  }, [room.id, room.room_no, room.status, room.stay_type, room.check_out_time, room.booking_id, extendWholeGroup, groupRoomIdsKey]);
 
   const totalToPay = Number(actualPrice || 0) + (keyDepositEnabled ? Number(keyDepositAmount || 0) : 0) + getTotalExtrasAmount() + groupSubRoomsTotal;
   const totalPaid = Math.max(0, pastPayments.reduce((sum, p) => {
@@ -1094,8 +1237,8 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
     }
   }
 
-  // หากเป็นการเช็คอินเข้าพักจริงวันนี้ (ไม่ใช่แค่จองล่วงหน้า) ต้องชำระเงินเต็มจำนวน
-  const isActualCheckin = dateOffset === 0;
+  // หากเป็นการเช็คอินเข้าพักจริงวันนี้ (ไม่ใช่แค่จองล่วงหน้า หรือจองห้องรอทำความสะอาดวันนี้) ต้องชำระเงินเต็มจำนวน
+  const isActualCheckin = dateOffset === 0 && !isDirtyTodayReserveOnly;
   const isFreshUnderpaid = isActualCheckin && !isExistingBooking && (currentEnteredPayment < totalToPay);
   const freshShortage = Math.max(0, totalToPay - currentEnteredPayment);
 
@@ -1554,17 +1697,17 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
 
   // ประเภทหลักของห้องพัก (เตียงเดี่ยว | เตียงคู่ | บ้าน)
   const roomPrimaryType: PrimaryRoomType = roomMainTypesMap[room.id] || inferPrimaryRoomType(room.room_type);
-  // ช่วงเวลา Early Check-in (06:45:00 - 10:44:59 น.) — ใช้เฉพาะค้างคืนเท่านั้น (ชั่วคราวไม่คิด)
-  const earlyCheckinBand = (dateOffset === 0 && activeTab === 'overnight') ? getCurrentEarlyCheckinBand(now) : null;
+  // ช่วงเวลา Early Check-in (06:45:00 - 10:44:59 น.) — ใช้เฉพาะค้างคืนที่เข้าพักจริงเท่านั้น (ชั่วคราว/จองห้องรอทำไม่คิด)
+  const earlyCheckinBand = (dateOffset === 0 && !isDirtyTodayReserveOnly && activeTab === 'overnight') ? getCurrentEarlyCheckinBand(now) : null;
   const earlyCheckinFee = earlyCheckinBand ? calculateEarlyCheckinFee(earlyCheckinBand, roomPrimaryType, earlyCheckinRates) : 0;
 
   // ซิงค์ค่าบริการ Early Check-in อัตโนมัติ:
-  // - หากเป็นการจองล่วงหน้า (dateOffset > 0) หรือพักชั่วคราว (short_stay): ตัดออกโดยอัตโนมัติ
+  // - หากเป็นการจองล่วงหน้า (dateOffset > 0), จองห้องรอทำความสะอาดวันนี้, หรือพักชั่วคราว (short_stay): ตัดออกโดยอัตโนมัติ
   // - หากเช็คอินจริงแบบค้างคืนในเวลา 06:45 - 10:44 น.: เพิ่มเข้าบิลอัตโนมัติ
   useEffect(() => {
     if (room.status === 'occupied') return;
 
-    const isReservation = dateOffset > 0;
+    const isReservation = dateOffset > 0 || isDirtyTodayReserveOnly;
     if (isReservation || activeTab !== 'overnight') {
       setDailyExtras(prev => prev.filter(e => (!e.isEarlyCheckin && e.id !== 'early_checkin_fee') || e.isSaved));
       return;
@@ -1654,8 +1797,8 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
       alert('กรุณาเปิดกะก่อนทำการจองหรือ Check-in');
       return;
     }
-    // กฎข้ามสถานที่: จองไว้ก่อนเท่านั้น ห้ามเช็คอินทันที และห้ามรับเงินสดข้ามสถานที่
-    const effectiveIsReservationForToday = isCrossLocation ? true : isReservationForToday;
+    // กฎข้ามสถานที่ หรือ ห้องที่รอ/กำลังทำความสะอาดวันนี้: จองไว้ก่อนเท่านั้น ห้ามเช็คอินทันที (และห้ามรับเงินสดข้ามสถานที่)
+    const effectiveIsReservationForToday = (isCrossLocation || isDirtyTodayReserveOnly) ? true : isReservationForToday;
     if (isCrossLocation) {
       const cashCheck = isSplitPayment ? (Number(payCash) || 0) : (paymentMethod === 'cash' ? totalToPay : 0);
       if (cashCheck > 0) {
@@ -2172,7 +2315,11 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
         details: `${actionType === 'checkin' ? 'เช็คอิน' : 'จองห้องพัก'} ห้อง ${room.room_no} (${type === 'overnight' ? `ค้างคืน ${nights} คืน` : `ชั่วคราว ${hours} ชม.`}) ราคาค่าห้อง ฿${Number(actualPrice || 0).toLocaleString()}${keyDepositEnabled && Number(keyDepositAmount) > 0 ? ` + มัดจำ ฿${Number(keyDepositAmount).toLocaleString()}` : ''}${extrasDesc}${groupDesc}`
       });
       setNewBookingId(insertedBooking.id);
-      onClose();
+      if (effectiveIsReservationForToday || dateOffset > 0) {
+        onUpdate();
+      } else {
+        onClose();
+      }
     } else {
       onUpdate();
     }
@@ -3596,94 +3743,216 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
       return;
     }
 
+    const nNights = Math.max(1, Number(extendNights) || 1);
+    const shouldExtendGroup = type === 'nights' && extendWholeGroup && activeOccupiedGroupRooms.length > 1;
+
     setLoading(true);
-    
-    const prevCheckout = new Date(room.check_out_time);
-    const currentCheckout = new Date(room.check_out_time);
-    const nNights = Number(extendNights) || 1;
-    const nightRate = Number(room.price_night || 0);
-    let nextActualPrice = Number(room.actual_price || 0);
-    
-    if (type === 'nights') {
-      currentCheckout.setDate(currentCheckout.getDate() + nNights);
-      nextActualPrice += nightRate * nNights;
-      
-      // 1. Void รายการ "ค่าปรับออกช้า" ทั้งหมดของ booking นี้ (คง amount เดิมไว้)
-      await supabase
-        .from('ledger_transactions')
-        .update({ category: 'ค่าปรับออกช้า (Voided)' })
-        .eq('booking_id', room.booking_id)
-        .eq('category', 'ค่าปรับออกช้า');
+    try {
+      if (type === 'nights') {
+        // เตรียมรายการห้องเป้าหมาย (เดี่ยว หรือ ทุกห้องในกลุ่มที่ยัง status = checked_in อยู่จริง)
+        type ExtendTarget = {
+          bookingId: string;
+          roomId: string;
+          roomNo: string;
+          prevCheckout: Date;
+          newCheckout: Date;
+          nightRate: number;
+          prevActualPrice: number;
+        };
+        const targets: ExtendTarget[] = [];
 
-      // 2. เพิ่มแถวใน booking_daily_rates สำหรับแต่ละคืนที่พักต่อ เพื่อให้รับรู้รายได้รายคืนและกันตัดซ้ำตอน 09:45 น.
-      const { data: existingRates } = await supabase
-        .from('booking_daily_rates')
-        .select('target_date')
-        .eq('booking_id', room.booking_id);
-      const existingDateSet = new Set((existingRates || []).map(r => r.target_date));
-      const newRateRows: any[] = [];
-      const ledgerToInsert: any[] = [];
+        if (shouldExtendGroup && activeGroupInfo) {
+          const groupBookingIds = activeGroupInfo.rooms.map(gr => gr.bookingId);
+          const { data: grpBookings } = await supabase
+            .from('bookings')
+            .select('id, room_id, check_out_time, actual_price, status')
+            .in('id', groupBookingIds)
+            .eq('status', 'checked_in');
+          const roomInfoMap = new Map(allRooms.map(ar => [ar.id, ar]));
+          for (const gr of activeGroupInfo.rooms) {
+            const bk = (grpBookings || []).find((b: any) => b.id === gr.bookingId);
+            if (!bk || !bk.check_out_time) continue;
+            const rInfo = roomInfoMap.get(gr.roomId);
+            const pOut = new Date(bk.check_out_time);
+            const nOut = new Date(bk.check_out_time);
+            nOut.setDate(nOut.getDate() + nNights);
+            const rate = gr.roomId === room.id
+              ? Number(room.price_night || 0)
+              : Number(rInfo?.price_night || room.price_night || 0);
+            targets.push({
+              bookingId: bk.id,
+              roomId: gr.roomId,
+              roomNo: gr.roomNo,
+              prevCheckout: pOut,
+              newCheckout: nOut,
+              nightRate: rate,
+              prevActualPrice: Number(bk.actual_price || 0),
+            });
+          }
+        }
 
-      for (let i = 0; i < nNights; i++) {
-        const d = new Date(prevCheckout);
-        d.setDate(d.getDate() + i);
-        const dateStr = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-        if (!existingDateSet.has(dateStr)) {
-          newRateRows.push({
-            booking_id: room.booking_id,
-            target_date: dateStr,
-            amount: nightRate,
-            is_manual_override: false
+        if (targets.length === 0) {
+          const pOut = new Date(room.check_out_time);
+          const nOut = new Date(room.check_out_time);
+          nOut.setDate(nOut.getDate() + nNights);
+          targets.push({
+            bookingId: room.booking_id,
+            roomId: room.id,
+            roomNo: room.room_no,
+            prevCheckout: pOut,
+            newCheckout: nOut,
+            nightRate: Number(room.price_night || 0),
+            prevActualPrice: Number(room.actual_price || 0),
           });
         }
-        // หากวันที่พักต่อเป็นของวันนี้หรือก่อนหน้า ให้ตัดเข้า ledger_transactions ทันที (คืนในอนาคตจะถูกตัดตอน 09:45 อัตโนมัติ)
-        if (dateStr <= displayDateStr) {
-          ledgerToInsert.push({
-            shift_id: activeShift.id,
-            staff_name: activeShift.staff_name,
-            room_id: room.id,
-            booking_id: room.booking_id,
-            transaction_type: 'revenue',
-            category: 'room_charge',
-            notes: `พักต่อประจำวันที่ ${dateStr}`,
-            amount: nightRate
-          });
+
+        // 0. ตรวจคิวจองชนล่วงหน้าครบทุกห้องก่อนเริ่มบันทึก (ป้องกันอัปเดตค้างครึ่งกลุ่ม)
+        const targetRoomIds = targets.map(t => t.roomId);
+        const minPrevOut = new Date(Math.min(...targets.map(t => t.prevCheckout.getTime())));
+        const maxNewOut = new Date(Math.max(...targets.map(t => t.newCheckout.getTime())));
+        const { data: overlapRows } = await supabase
+          .from('bookings')
+          .select('id, room_id, guest_name, check_in_time, check_out_time, status')
+          .in('room_id', targetRoomIds)
+          .in('status', ['reserved', 'checked_in'])
+          .lt('check_in_time', maxNewOut.toISOString())
+          .gt('check_out_time', minPrevOut.toISOString());
+
+        const selfBookingIds = new Set(targets.map(t => t.bookingId));
+        const conflicts: string[] = [];
+        for (const t of targets) {
+          const hit = (overlapRows || []).find((o: any) =>
+            o.room_id === t.roomId &&
+            !selfBookingIds.has(o.id) &&
+            new Date(o.check_in_time).getTime() < t.newCheckout.getTime() &&
+            new Date(o.check_out_time).getTime() > t.prevCheckout.getTime()
+          );
+          if (hit) {
+            const hitDate = new Date(hit.check_in_time).toLocaleDateString('th-TH', { day: 'numeric', month: 'short' });
+            conflicts.push(`• ห้อง ${t.roomNo} ชนคิวจอง ${hitDate} (${hit.guest_name || 'ไม่ระบุชื่อ'})`);
+          }
         }
-      }
+        if (conflicts.length > 0) {
+          alert(
+            `🚫 ไม่สามารถต่อคืน +${nNights} คืนได้ เนื่องจากมีคิวจองทับซ้อน:\n${conflicts.join('\n')}` +
+            (targets.length > 1 ? `\n\n💡 หากต้องการต่อเฉพาะห้องที่ว่าง ให้เอาติ๊ก "ต่อคืนพร้อมกันทั้งกลุ่ม" ออกก่อนครับ` : '')
+          );
+          return;
+        }
 
-      if (newRateRows.length > 0) {
-        await supabase.from('booking_daily_rates').insert(newRateRows);
+        // 1. บันทึกต่อคืนทีละห้อง (ใช้ราคา price_night ของแต่ละห้องเอง)
+        for (const t of targets) {
+          const nextActualPrice = t.prevActualPrice + t.nightRate * nNights;
+
+          // Void รายการ "ค่าปรับออกช้า" ของ booking นี้ (คง amount เดิมไว้)
+          await supabase
+            .from('ledger_transactions')
+            .update({ category: 'ค่าปรับออกช้า (Voided)' })
+            .eq('booking_id', t.bookingId)
+            .eq('category', 'ค่าปรับออกช้า');
+
+          // เพิ่มแถวใน booking_daily_rates สำหรับแต่ละคืนที่พักต่อ
+          const { data: existingRates } = await supabase
+            .from('booking_daily_rates')
+            .select('target_date')
+            .eq('booking_id', t.bookingId);
+          const existingDateSet = new Set((existingRates || []).map(r => r.target_date));
+          const newRateRows: any[] = [];
+          const ledgerToInsert: any[] = [];
+
+          for (let i = 0; i < nNights; i++) {
+            const d = new Date(t.prevCheckout);
+            d.setDate(d.getDate() + i);
+            const dateStr = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+            if (!existingDateSet.has(dateStr)) {
+              newRateRows.push({
+                booking_id: t.bookingId,
+                target_date: dateStr,
+                amount: t.nightRate,
+                is_manual_override: false
+              });
+            }
+            if (dateStr <= displayDateStr) {
+              ledgerToInsert.push({
+                shift_id: activeShift.id,
+                staff_name: activeShift.staff_name,
+                room_id: t.roomId,
+                booking_id: t.bookingId,
+                transaction_type: 'revenue',
+                category: 'room_charge',
+                notes: targets.length > 1 ? `พักต่อทั้งกลุ่มประจำวันที่ ${dateStr}` : `พักต่อประจำวันที่ ${dateStr}`,
+                amount: t.nightRate
+              });
+            }
+          }
+
+          if (newRateRows.length > 0) {
+            await supabase.from('booking_daily_rates').insert(newRateRows);
+          }
+          if (ledgerToInsert.length > 0) {
+            await supabase.from('ledger_transactions').insert(ledgerToInsert);
+          }
+
+          if (dateOffset === 0) {
+            await supabase
+              .from('rooms')
+              .update({
+                check_out_time: t.newCheckout.toISOString(),
+                stay_type: 'overnight',
+                actual_price: nextActualPrice
+              })
+              .eq('id', t.roomId);
+          }
+
+          await supabase
+            .from('bookings')
+            .update({
+              check_out_time: t.newCheckout.toISOString(),
+              actual_price: nextActualPrice
+            })
+            .eq('id', t.bookingId);
+        }
+
+        const totalAdded = targets.reduce((s, t) => s + t.nightRate * nNights, 0);
+        await logActivity({
+          category: 'checkin',
+          action: 'update',
+          staffName: actorName,
+          shiftName: activeShift?.staff_name || null,
+          roomNo: room.room_no,
+          target: targets.length > 1
+            ? `กลุ่ม ${targets.length} ห้อง (${targets.map(t => t.roomNo).join(', ')})`
+            : `ห้อง ${room.room_no}`,
+          details: `ต่อเวลาพัก +${nNights} คืน ${targets.length > 1 ? `พร้อมกันทั้งกลุ่ม (${targets.map(t => `${t.roomNo}: +฿${(t.nightRate * nNights).toLocaleString()}`).join(', ')})` : ''} รวม +฿${totalAdded.toLocaleString()}`
+        });
+      } else {
+        const currentCheckout = new Date(room.check_out_time);
+        currentCheckout.setHours(currentCheckout.getHours() + (Number(extendHours) || 1));
+        const nextActualPrice = Number(room.actual_price || 0);
+
+        if (dateOffset === 0) {
+          await supabase
+            .from('rooms')
+            .update({
+              check_out_time: currentCheckout.toISOString(),
+              stay_type: room.stay_type,
+              actual_price: nextActualPrice
+            })
+            .eq('id', room.id);
+        }
+
+        await supabase
+          .from('bookings')
+          .update({
+            check_out_time: currentCheckout.toISOString(),
+            actual_price: nextActualPrice
+          })
+          .eq('id', room.booking_id);
       }
-      if (ledgerToInsert.length > 0) {
-        await supabase.from('ledger_transactions').insert(ledgerToInsert);
-      }
-    } else {
-      currentCheckout.setHours(currentCheckout.getHours() + (Number(extendHours) || 1));
+      onUpdate();
+    } finally {
+      setLoading(false);
     }
-
-    // อัปเดตเวลาออกในตาราง rooms (ถ้าเป็นวันนี้)
-    if (dateOffset === 0) {
-      await supabase
-        .from('rooms')
-        .update({
-          check_out_time: currentCheckout.toISOString(),
-          stay_type: type === 'nights' ? 'overnight' : room.stay_type,
-          actual_price: nextActualPrice
-        })
-        .eq('id', room.id);
-    }
-
-    // อัปเดตเวลาออกและราคาในตาราง bookings
-    await supabase
-      .from('bookings')
-      .update({
-        check_out_time: currentCheckout.toISOString(),
-        actual_price: nextActualPrice
-      })
-      .eq('id', room.booking_id);
-
-    setLoading(false);
-    onUpdate();
   };
 
   // ถ้าย้อนอดีต ให้ดูได้อย่างเดียว
@@ -3739,9 +4008,20 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
 
         <div className="p-6 overflow-y-auto">
           
-          {/* 1. ห้องว่าง / จองแล้ว / กำลังพัก (Form View) */}
-          {(!room.status || room.status === 'available' || room.status === 'reserved' || room.status === 'occupied') && (
+          {/* 1. ห้องว่าง / จองแล้ว / กำลังพัก / จองคิวห้องรอทำความสะอาดวันนี้ (Form View) */}
+          {(!room.status || room.status === 'available' || room.status === 'reserved' || room.status === 'occupied' || (isDirtyTodayReserveOnly && !room.incoming_today)) && (
             <div className="space-y-4">
+              {isDirtyTodayReserveOnly && (
+                <div className="bg-rose-50 border-2 border-rose-300 text-rose-950 p-3 rounded-xl text-xs space-y-1 shadow-xs">
+                  <div className="font-black flex items-center gap-1.5 text-rose-800">
+                    <span>🧹📌</span>
+                    <span>ห้องกำลัง{room.status === 'cleaning' ? 'ทำความสะอาด' : 'รอทำความสะอาด'} — โหมดจองคิวเข้าพักวันนี้</span>
+                  </div>
+                  <p className="text-[11px] text-rose-800/90 leading-relaxed">
+                    ระบบจะบันทึกเป็น <b>&ldquo;จองเข้าวันนี้&rdquo;</b> และติดป้าย <b>ด่วน!</b> บนการ์ดห้องเพื่อให้แม่บ้านรีบทำความสะอาดก่อน — เมื่อแม่บ้านกดเสร็จ การ์ดจะเปลี่ยนเป็น <b>สีม่วง (พร้อมเช็คอิน)</b> อัตโนมัติ
+                  </p>
+                </div>
+              )}
               {isCrossLocation && (
                 <div className="bg-amber-50 border-2 border-amber-300 text-amber-900 p-3 rounded-xl text-xs space-y-1 shadow-xs">
                   <div className="font-black flex items-center gap-1.5 text-amber-950">
@@ -4160,7 +4440,7 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
                     <span>🌙</span>
                     <span>ค้างคืน</span>
                   </button>
-                  {dateOffset === 0 && (
+                  {dateOffset === 0 && !isDirtyTodayReserveOnly && (
                     <button 
                       type="button"
                       onClick={() => setActiveTab('short_stay')}
@@ -4203,7 +4483,7 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
                     <button 
                       type="button"
                       onClick={() => activeTab === 'overnight' ? handleNightsChange(-1) : handleHoursChange(-1)}
-                      disabled={isBookingLocked || (activeTab === 'overnight' ? (Number(nights) <= (dateOffset === 0 ? 0 : 1)) : Number(hours) <= 3)}
+                      disabled={isBookingLocked || (activeTab === 'overnight' ? (Number(nights) <= ((dateOffset === 0 && !isDirtyTodayReserveOnly) ? 0 : 1)) : Number(hours) <= 3)}
                       className="w-10 h-10 rounded-xl bg-slate-100 hover:bg-indigo-50 text-indigo-700 font-bold text-xl flex items-center justify-center disabled:opacity-30 disabled:pointer-events-none transition-colors"
                     >
                       -
@@ -4214,13 +4494,38 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
                     <button 
                       type="button"
                       onClick={() => activeTab === 'overnight' ? handleNightsChange(1) : handleHoursChange(1)}
-                      disabled={isBookingLocked}
+                      disabled={isBookingLocked || (activeTab === 'overnight' && nextBookingLimit !== null && Number(nights || 0) >= nextBookingLimit.maxNights)}
                       className="w-10 h-10 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-bold text-xl flex items-center justify-center disabled:opacity-30 disabled:pointer-events-none transition-colors"
                     >
                       +
                     </button>
                   </div>
                 </div>
+                {activeTab === 'overnight' && nextBookingLimit !== null && (nextBookingLimit.maxNights <= 30 || Number(nights || 0) >= nextBookingLimit.maxNights) && (() => {
+                  const isExceeded = Number(nights || 0) > nextBookingLimit.maxNights;
+                  const minAllowed = (dateOffset === 0 && !isDirtyTodayReserveOnly) ? 0 : 1;
+                  const nextDateStr = new Date(nextBookingLimit.checkInTime).toLocaleDateString('th-TH', { day: 'numeric', month: 'short' });
+                  return (
+                    <div className={`mt-1.5 px-3 py-1.5 rounded-xl text-[11px] font-bold flex items-center justify-between gap-2 border ${
+                      isExceeded
+                        ? 'bg-rose-50 border-rose-300 text-rose-700'
+                        : 'bg-amber-50 border-amber-200 text-amber-800'
+                    }`}>
+                      <span>
+                        {isExceeded ? '⚠️ ชนคิวจอง!' : '🔒'} พักได้สูงสุด <b>{nextBookingLimit.maxNights} คืน</b> (ห้อง {nextBookingLimit.roomNo} มีจองเข้า {nextDateStr}{nextBookingLimit.guestName ? ` • ${nextBookingLimit.guestName}` : ''})
+                      </span>
+                      {isExceeded && nextBookingLimit.maxNights >= minAllowed && !isBookingLocked && (
+                        <button
+                          type="button"
+                          onClick={() => setNights(nextBookingLimit.maxNights)}
+                          className="shrink-0 px-2 py-0.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[10px] font-black"
+                        >
+                          ปรับเป็น {nextBookingLimit.maxNights} คืน
+                        </button>
+                      )}
+                    </div>
+                  );
+                })()}
                 {renderFieldHistory('nights')}
               </div>
 
@@ -5641,6 +5946,20 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
                         </p>
                       )}
                     </div>
+                  ) : isDirtyTodayReserveOnly ? (
+                    <div className="flex flex-col gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleCheckIn('overnight', true)}
+                        disabled={loading || (nextBookingLimit !== null && Number(nights || 0) > nextBookingLimit.maxNights)}
+                        className="w-full py-4 text-white font-bold rounded-2xl text-base transition-all active:scale-98 bg-rose-600 hover:bg-rose-700 disabled:bg-slate-300 shadow-lg shadow-rose-600/25 flex items-center justify-center gap-2"
+                      >
+                        <span>📌</span>
+                        <span>
+                          {loading ? 'กำลังบันทึก...' : `ยืนยันจองคิววันนี้ (รอแม่บ้านทำเสร็จ${isCrossLocation ? ` • ${roomLocation}` : ''})`}
+                        </span>
+                      </button>
+                    </div>
                   ) : isCrossLocation ? (
                     <div className="flex flex-col gap-2">
                       <button 
@@ -5925,21 +6244,60 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
 
                   {/* ต่อเวลาเป็นคืน (เฉพาะค้างคืน และต้องไม่มีคิวจองชนวันนี้) */}
                   {room.stay_type !== 'short_stay' && !sameDayConflictBooking && (
-                    <div className="flex gap-3">
-                      <div className="flex-1 relative">
-                        <span className="absolute left-3 top-3.5 text-slate-400">🌙</span>
-                        <input 
-                          type="number" min="1" 
-                          value={extendNights} onChange={(e) => setExtendNights(e.target.value === '' ? '' : Number(e.target.value))}
-                          className="w-full border-slate-200 rounded-xl pl-9 pr-4 py-3 font-bold focus:ring-blue-500 focus:border-blue-500 bg-slate-50 placeholder-slate-300"
-                        />
+                    <div className="space-y-2">
+                      {activeOccupiedGroupRooms.length > 1 && (
+                        <label className="flex items-center gap-2 px-3 py-2 rounded-xl bg-indigo-50 border border-indigo-200 text-xs font-bold text-indigo-900 cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={extendWholeGroup}
+                            onChange={(e) => setExtendWholeGroup(e.target.checked)}
+                            className="w-4 h-4 rounded border-indigo-300 text-indigo-600 focus:ring-indigo-500"
+                          />
+                          <span>
+                            👑 ต่อคืนพร้อมกันทั้งกลุ่ม ({activeOccupiedGroupRooms.length} ห้องที่ยังพัก: {activeOccupiedGroupRooms.map(g => g.roomNo).join(', ')})
+                          </span>
+                        </label>
+                      )}
+                      <div className="flex gap-3">
+                        <div className="flex-1 relative">
+                          <span className="absolute left-3 top-3.5 text-slate-400">🌙</span>
+                          <input 
+                            type="number"
+                            min="1"
+                            max={maxExtendLimit !== null ? Math.max(1, maxExtendLimit.maxNights) : undefined}
+                            value={extendNights}
+                            onChange={(e) => {
+                              if (e.target.value === '') { setExtendNights(''); return; }
+                              let v = Math.max(1, Number(e.target.value) || 1);
+                              if (maxExtendLimit !== null && maxExtendLimit.maxNights > 0) {
+                                v = Math.min(v, maxExtendLimit.maxNights);
+                              }
+                              setExtendNights(v);
+                            }}
+                            className="w-full border border-slate-200 rounded-xl pl-9 pr-4 py-3 font-bold focus:ring-blue-500 focus:border-blue-500 bg-slate-50 placeholder-slate-300"
+                          />
+                        </div>
+                        <button 
+                          onClick={() => handleExtend('nights')}
+                          disabled={loading || (maxExtendLimit !== null && (maxExtendLimit.maxNights <= 0 || (Number(extendNights) || 1) > maxExtendLimit.maxNights))}
+                          className="bg-slate-800 text-white px-4 rounded-xl font-bold hover:bg-slate-900 disabled:bg-slate-300 active:scale-95 whitespace-nowrap"
+                        >
+                          {extendWholeGroup && activeOccupiedGroupRooms.length > 1
+                            ? `ต่อทั้งกลุ่ม (${activeOccupiedGroupRooms.length} ห้อง)`
+                            : 'ต่อเวลาพัก (+คืน)'}
+                        </button>
                       </div>
-                      <button 
-                        onClick={() => handleExtend('nights')} disabled={loading}
-                        className="bg-slate-800 text-white px-4 rounded-xl font-bold hover:bg-slate-900 active:scale-95"
-                      >
-                        ต่อเวลาพัก (+คืน)
-                      </button>
+                      {maxExtendLimit !== null && maxExtendLimit.maxNights <= 30 && (
+                        <p className={`text-[11px] font-bold px-2.5 py-1 rounded-lg border ${
+                          maxExtendLimit.maxNights <= 0
+                            ? 'bg-rose-50 border-rose-200 text-rose-700'
+                            : 'bg-amber-50 border-amber-200 text-amber-800'
+                        }`}>
+                          {maxExtendLimit.maxNights <= 0
+                            ? `🚫 ห้อง ${maxExtendLimit.roomNo} มีคิวจองเข้า ${new Date(maxExtendLimit.checkInTime).toLocaleDateString('th-TH', { day: 'numeric', month: 'short' })} — ${extendWholeGroup && activeOccupiedGroupRooms.length > 1 ? 'เอาติ๊ก "ทั้งกลุ่ม" ออกเพื่อต่อเฉพาะห้องที่ว่าง' : 'ไม่สามารถต่อคืนได้'}`
+                            : `🔒 ต่อได้สูงสุด ${maxExtendLimit.maxNights} คืน (ห้อง ${maxExtendLimit.roomNo} มีจองเข้า ${new Date(maxExtendLimit.checkInTime).toLocaleDateString('th-TH', { day: 'numeric', month: 'short' })}${maxExtendLimit.guestName ? ` • ${maxExtendLimit.guestName}` : ''})`}
+                        </p>
+                      )}
                     </div>
                   )}
 
@@ -6089,9 +6447,12 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
             </div>
           )}
 
-          {/* 3. ห้องรอทำความสะอาด / กำลังทำความสะอาด (เฉพาะวันนี้) */}
-          {(room.status === 'dirty' || room.status === 'cleaning') && dateOffset === 0 && (
+          {/* 3. ห้องรอทำความสะอาด / กำลังทำความสะอาด ที่มีคิวจองเข้าวันนี้แล้ว (เฉพาะวันนี้) */}
+          {(room.status === 'dirty' || room.status === 'cleaning') && dateOffset === 0 && room.incoming_today && (
             <div className="text-center py-4">
+              <div className="inline-block mb-3 px-3 py-1 rounded-full bg-rose-100 border border-rose-300 text-rose-700 text-xs font-black">
+                🚨 ด่วน! ห้องนี้มีคิวจองเข้าพักวันนี้แล้ว
+              </div>
               <div className="text-5xl mb-4 animate-bounce">🧹</div>
               <h3 className="text-lg font-bold text-slate-700 mb-6">
                 {room.status === 'dirty' ? 'ห้องนี้กำลังรอทำความสะอาด' : 'กำลังทำความสะอาด...'}

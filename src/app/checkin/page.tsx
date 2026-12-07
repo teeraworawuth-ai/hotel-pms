@@ -141,7 +141,13 @@ export default function CheckinPage() {
   const handleRoomClick = async (room: RoomStatus) => {
     if (room.status === 'dirty' || room.status === 'cleaning') {
       if (isStaff && !authUser?.can_clean && !activeShift?.can_clean) {
-        alert('ผู้ใช้นี้ไม่มีสิทธิ์ทำความสะอาดห้อง');
+        if (dateOffset === 0 && !room.incoming_today) {
+          setSelectedRoom(room);
+          return;
+        }
+        alert(room.incoming_today
+          ? 'ห้องนี้มีคิวจองเข้าพักวันนี้แล้ว และกำลังรอแม่บ้านทำความสะอาด (ผู้ใช้นี้ไม่มีสิทธิ์เปลี่ยนสถานะทำความสะอาด)'
+          : 'ผู้ใช้นี้ไม่มีสิทธิ์ทำความสะอาดห้อง');
         return;
       }
       const now = Date.now();
@@ -1654,14 +1660,27 @@ export default function CheckinPage() {
                 <div className="grid grid-cols-4 sm:grid-cols-5 md:grid-cols-6 lg:grid-cols-8 xl:grid-cols-10 2xl:grid-cols-12 gap-1.5 sm:gap-2 lg:gap-2.5">
                   {locRooms.map(room => {
                     const statusClass = getStatusClasses(room.status);
+                    const isUrgentDirtyToday = Boolean(
+                      dateOffset === 0 &&
+                      room.incoming_today &&
+                      (room.status === 'dirty' || room.status === 'cleaning')
+                    );
                     const details = getStayDetails(room);
                     
                     return (
                       <button
                         key={room.id}
                         onClick={() => handleRoomClick(room)}
-                        className={`relative aspect-[16/14] w-full flex items-center justify-center rounded-xl border-2 transition-all active:scale-95 group overflow-hidden ${statusClass}`}
+                        className={`relative aspect-[16/14] w-full flex items-center justify-center rounded-xl border-2 transition-all active:scale-95 group overflow-hidden ${statusClass} ${isUrgentDirtyToday ? 'border-rose-400 ring-2 ring-rose-300/80' : ''}`}
                       >
+                        {isUrgentDirtyToday && (
+                          <span
+                            className="absolute top-[2px] left-[2px] z-30 bg-rose-500 text-white text-[7px] sm:text-[8.5px] font-black px-1 py-[1px] rounded leading-none shadow-xs animate-pulse pointer-events-none"
+                            title="มีคิวจองเข้าพักวันนี้ — รีบทำความสะอาดด่วน!"
+                          >
+                            ด่วน!
+                          </span>
+                        )}
                         {/* Left Section (Details) */}
                         {(room.status === 'occupied' || room.status === 'reserved' || room.status === 'dirty') && (
                           <div className="absolute top-0.5 left-0 bottom-[14px] sm:bottom-[18px] w-[30%] flex flex-col justify-between items-start text-[7px] sm:text-[9.5px] leading-none font-semibold opacity-90 pl-0.5 py-0.5">
@@ -1824,6 +1843,16 @@ export default function CheckinPage() {
                             <div className="absolute bottom-[2px] sm:bottom-1.5 text-[12px] sm:text-lg opacity-80 flex items-center justify-center">
                               <span className={room.status === 'cleaning' ? 'animate-broom-swing inline-block' : ''}>🧹</span>
                             </div>
+                          )}
+                          {(room.status === 'dirty' || room.status === 'cleaning') && dateOffset === 0 && !room.incoming_today && !isHousekeeper && !isExecutiveReadOnly && (
+                            <span
+                              role="button"
+                              onClick={(e) => { e.stopPropagation(); setSelectedRoom(room); }}
+                              className="absolute bottom-[1px] left-[2px] text-[7.5px] sm:text-[9px] font-black z-40 cursor-pointer bg-rose-50 hover:bg-rose-500 text-rose-700 hover:text-white border border-rose-300 rounded px-1 py-[1px] leading-none transition-colors shadow-2xs"
+                              title="จองคิวห้องนี้เข้าพักวันนี้ (รอแม่บ้านทำเสร็จ)"
+                            >
+                              +จอง
+                            </span>
                           )}
                           {room.status === 'cleaning' && (
                             <span
