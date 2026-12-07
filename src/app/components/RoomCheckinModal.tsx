@@ -126,6 +126,8 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
     location: string | null;
     roomType: string;
     price: number | '';
+    unitPriceNight: number;
+    unitPriceTemp: number;
     keyDeposit: number | '';
     keyDepositEnabled: boolean;
   }[]>([]);
@@ -1009,6 +1011,43 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
   };
 
   const getTotalExtrasAmount = () => dailyExtras.reduce((sum, ext) => sum + extraLineTotal(ext), 0);
+
+  const calcSubRoomPrice = (
+    unitPriceNight: number,
+    unitPriceTemp: number,
+    tab: 'overnight' | 'short_stay',
+    nightsVal: number | '',
+    hoursVal: number | ''
+  ): number => {
+    if (tab === 'overnight') {
+      const numNightsCount = Math.max(1, Number(nightsVal) || 1);
+      return Math.round(unitPriceNight * numNightsCount);
+    }
+    const base3Hr = Number(unitPriceTemp) || 0;
+    if (base3Hr <= 0) return 0;
+    const numHours = Math.max(3, Number(hoursVal) || 3);
+    const extraHourRate = roundUpToEasyChange(base3Hr / 3);
+    return base3Hr + (numHours - 3) * extraHourRate;
+  };
+
+  // คำนวณราคาห้องร่วมกลุ่ม (Group Sub-Rooms) อัตโนมัติทุกครั้งที่เปลี่ยนจำนวนคืน / ชั่วโมง / ประเภทการเข้าพัก
+  useEffect(() => {
+    if (isExistingBooking) return;
+    setGroupSubRooms(prev => {
+      if (prev.length === 0) return prev;
+      let changed = false;
+      const next = prev.map(sr => {
+        const nextPrice = calcSubRoomPrice(sr.unitPriceNight, sr.unitPriceTemp, activeTab, nights, hours);
+        if (sr.price !== nextPrice) {
+          changed = true;
+          return { ...sr, price: nextPrice };
+        }
+        return sr;
+      });
+      return changed ? next : prev;
+    });
+  }, [nights, hours, activeTab, isExistingBooking]);
+
   const groupSubRoomsRoomTotal = !isExistingBooking
     ? groupSubRooms.reduce((sum, sr) => sum + Number(sr.price || 0), 0)
     : 0;
@@ -3981,9 +4020,19 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
                           <div className="grid grid-cols-3 sm:grid-cols-4 gap-1.5">
                             {candidateRooms.map(cr => {
                               const numNightsCount = Math.max(1, Number(nights) || 1);
-                              const defaultPrice = activeTab === 'overnight'
-                                ? (Number(cr.price_night || actualPrice || 0) * numNightsCount)
-                                : Number(cr.price_temp || actualPrice || 0);
+                              const fallbackNightRate = activeTab === 'overnight'
+                                ? Math.round(Number(actualPrice || 0) / numNightsCount)
+                                : Number(room.price_night || 0);
+                              const unitPriceNight = Number(cr.price_night || 0) > 0
+                                ? Number(cr.price_night)
+                                : fallbackNightRate;
+                              const fallbackTempRate = activeTab === 'short_stay'
+                                ? Number(shortStayBase3Hr || actualPrice || 0)
+                                : Number(room.price_temp || 0);
+                              const unitPriceTemp = Number(cr.price_temp || 0) > 0
+                                ? Number(cr.price_temp)
+                                : fallbackTempRate;
+                              const defaultPrice = calcSubRoomPrice(unitPriceNight, unitPriceTemp, activeTab, nights, hours);
                               return (
                                 <button
                                   key={cr.id}
@@ -3997,6 +4046,8 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
                                         location: cr.location || null,
                                         roomType: cr.room_type,
                                         price: defaultPrice,
+                                        unitPriceNight,
+                                        unitPriceTemp,
                                         keyDeposit: keyDepositAmount === '' ? 200 : Number(keyDepositAmount),
                                         keyDepositEnabled: keyDepositEnabled
                                       }
@@ -4034,14 +4085,29 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
                           </div>
                           <div className="flex items-center gap-2 flex-wrap">
                             <div className="flex items-center gap-1">
-                              <span className="text-[10px] font-bold text-slate-500">ค่าห้อง: ฿</span>
+                              <span className="text-[10px] font-bold text-slate-500">
+                                ค่าห้อง ({activeTab === 'overnight' ? `${Math.max(1, Number(nights) || 1)} คืน` : `${Math.max(3, Number(hours) || 3)} ชม.`}): ฿
+                              </span>
                               <input
                                 type="number"
                                 min={0}
                                 value={sr.price}
                                 onChange={e => {
                                   const val = e.target.value === '' ? '' : Number(e.target.value);
-                                  setGroupSubRooms(prev => prev.map(item => item.roomId === sr.roomId ? { ...item, price: val } : item));
+                                  const numNightsCount = Math.max(1, Number(nights) || 1);
+                                  const numHours = Math.max(3, Number(hours) || 3);
+                                  setGroupSubRooms(prev => prev.map(item => {
+                                    if (item.roomId !== sr.roomId) return item;
+                                    if (val === '') return { ...item, price: '' };
+                                    if (activeTab === 'overnight') {
+                                      return { ...item, price: val, unitPriceNight: val / numNightsCount };
+                                    }
+                                    return {
+                                      ...item,
+                                      price: val,
+                                      unitPriceTemp: numHours === 3 ? val : item.unitPriceTemp
+                                    };
+                                  }));
                                 }}
                                 className="w-20 border border-slate-300 rounded px-1.5 py-0.5 text-right font-black text-slate-900 text-xs"
                               />
