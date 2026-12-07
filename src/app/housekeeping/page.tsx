@@ -1,138 +1,314 @@
 "use client";
 
-import { useEffect, useState, useRef } from "react";
+import { useEffect, useState, useRef, useCallback } from "react";
 import { supabase } from "@/lib/supabase";
+import { PrimaryRoomType } from "@/lib/earlyCheckin";
+import {
+  getLoggedInStaffName,
+  isHousePrimaryType,
+  logHousekeepingAction,
+  playHousekeepingAlert,
+  resolveRoomPrimaryType,
+  RoomInspection,
+  unlockHousekeepingAudio,
+} from "@/lib/housekeeping";
+import CleaningNoteModal from "@/app/components/CleaningNoteModal";
+import RoomInspectionModal from "@/app/components/RoomInspectionModal";
 
 type Room = {
   id: string;
   room_no: string;
   room_type: string;
   location: string | null;
-  status: 'available' | 'occupied' | 'dirty' | 'reserved' | 'cleaning' | null;
+  status: "available" | "occupied" | "dirty" | "reserved" | "cleaning" | null;
+  incoming_today?: boolean;
 };
 
 export default function HousekeepingPage() {
   const [rooms, setRooms] = useState<Room[]>([]);
+  const [roomMainTypesMap, setRoomMainTypesMap] = useState<Record<string, PrimaryRoomType>>({});
+  const [pendingInspections, setPendingInspections] = useState<RoomInspection[]>([]);
+  const [activeInspection, setActiveInspection] = useState<RoomInspection | null>(null);
+  const [noteRoom, setNoteRoom] = useState<{ id: string; room_no: string } | null>(null);
   const [loading, setLoading] = useState(true);
-  
+  const [soundEnabled, setSoundEnabled] = useState(false);
+  const [staffName, setStaffName] = useState<string | null>(null);
+
   // สำหรับจับเวลา Double Tap
   const lastTapRef = useRef<{ [key: string]: number }>({});
   const tapTimeoutRef = useRef<{ [key: string]: NodeJS.Timeout }>({});
+  const soundEnabledRef = useRef(false);
+  const seenInspectionIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    setStaffName(getLoggedInStaffName());
+    try {
+      const saved = localStorage.getItem("hk_sound_enabled");
+      if (saved === "1") {
+        setSoundEnabled(true);
+        soundEnabledRef.current = true;
+      }
+    } catch {}
+  }, []);
+
+  const fetchRooms = useCallback(async () => {
+    const todayStart = new Date();
+    todayStart.setHours(0, 0, 0, 0);
+    const todayEnd = new Date(todayStart);
+    todayEnd.setDate(todayEnd.getDate() + 1);
+
+    const [roomRes, mainTypesRes, bookingRes] = await Promise.all([
+      supabase
+        .from("rooms")
+        .select("id, room_no, room_type, location, status")
+        .in("status", ["dirty", "cleaning"])
+        .order("room_no", { ascending: true }),
+      supabase.from("system_settings").select("value").eq("key", "room_main_types").maybeSingle(),
+      supabase
+        .from("bookings")
+        .select("room_id")
+        .eq("status", "reserved")
+        .gte("check_in_time", todayStart.toISOString())
+        .lt("check_in_time", todayEnd.toISOString()),
+    ]);
+
+    if (mainTypesRes.data?.value) {
+      setRoomMainTypesMap(mainTypesRes.data.value as Record<string, PrimaryRoomType>);
+    }
+    const incomingSet = new Set((bookingRes.data || []).map((b: any) => b.room_id));
+    if (!roomRes.error && roomRes.data) {
+      setRooms(
+        (roomRes.data as Room[]).map(r => ({
+          ...r,
+          incoming_today: incomingSet.has(r.id),
+        }))
+      );
+    }
+    setLoading(false);
+  }, []);
+
+  const fetchPendingInspections = useCallback(async (allowAlert = false) => {
+    try {
+      const { data, error } = await supabase
+        .from("room_inspections")
+        .select("*")
+        .eq("status", "pending")
+        .order("requested_at", { ascending: true });
+      if (error || !data) return;
+      const rows = data as RoomInspection[];
+      if (allowAlert && soundEnabledRef.current) {
+        const hasNew = rows.some(r => !seenInspectionIdsRef.current.has(r.id));
+        if (hasNew) playHousekeepingAlert("inspect");
+      }
+      seenInspectionIdsRef.current = new Set(rows.map(r => r.id));
+      setPendingInspections(rows);
+    } catch {}
+  }, []);
 
   useEffect(() => {
     fetchRooms();
+    fetchPendingInspections(false);
 
-    // ตั้งค่า Supabase Realtime ให้หน้าจอเปลี่ยนทันทีที่ Font Desk เช็คเอาท์
-    const roomSubscription = supabase
-      .channel('housekeeping-realtime')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'rooms' }, (payload) => {
+    const roomSub = supabase
+      .channel("housekeeping-realtime-v2")
+      .on("postgres_changes", { event: "*", schema: "public", table: "rooms" }, (payload: any) => {
+        if (
+          soundEnabledRef.current &&
+          payload?.new?.status === "dirty" &&
+          payload?.old?.status !== "dirty"
+        ) {
+          playHousekeepingAlert("urgent");
+        }
         fetchRooms();
+      })
+      .on("postgres_changes", { event: "*", schema: "public", table: "bookings" }, () => {
+        fetchRooms();
+      })
+      .on("postgres_changes", { event: "*", schema: "public", table: "room_inspections" }, (payload: any) => {
+        const isNewPending = payload?.eventType === "INSERT" && payload?.new?.status === "pending";
+        if (isNewPending && soundEnabledRef.current) {
+          playHousekeepingAlert("inspect");
+        }
+        fetchPendingInspections(false);
       })
       .subscribe();
 
+    // Poll สำรองทุก 20 วินาที เผื่อ Realtime หลุดบนมือถือ
+    const poll = setInterval(() => {
+      fetchPendingInspections(true);
+    }, 20000);
+
     return () => {
-      supabase.removeChannel(roomSubscription);
+      clearInterval(poll);
+      supabase.removeChannel(roomSub);
     };
-  }, []);
+  }, [fetchRooms, fetchPendingInspections]);
 
-  async function fetchRooms() {
-    setLoading(true);
-    // ดึงมาเฉพาะห้องที่ต้องการทำความสะอาด หรือ กำลังทำความสะอาด
-    const { data, error } = await supabase
-      .from('rooms')
-      .select('id, room_no, room_type, location, status')
-      .in('status', ['dirty', 'cleaning'])
-      .order('room_no', { ascending: true });
-
-    if (!error && data) {
-      setRooms(data as Room[]);
+  const toggleSound = async () => {
+    const next = !soundEnabled;
+    if (next) {
+      await unlockHousekeepingAudio();
+      playHousekeepingAlert("urgent");
     }
-    setLoading(false);
-  }
+    setSoundEnabled(next);
+    soundEnabledRef.current = next;
+    try {
+      localStorage.setItem("hk_sound_enabled", next ? "1" : "0");
+    } catch {}
+  };
 
-  const updateStatus = async (id: string, newStatus: string) => {
-    // อัปเดตใน UI ก่อนเพื่อให้ตอบสนองทันที (Optimistic UI)
-    setRooms(prev => prev.filter(r => {
-      if (r.id === id) {
-        if (newStatus === 'available') return false; // หายไปจากจอแม่บ้าน
-        return true;
-      }
-      return true;
-    }).map(r => r.id === id ? { ...r, status: newStatus as Room['status'] } : r));
+  const updateStatus = async (room: Room, newStatus: "cleaning" | "dirty" | "available", action: "start" | "cancel" | "done") => {
+    setRooms(prev =>
+      prev
+        .filter(r => !(r.id === room.id && newStatus === "available"))
+        .map(r => (r.id === room.id ? { ...r, status: newStatus } : r))
+    );
 
-    // ส่งไปอัปเดตบน Database
-    await supabase.from('rooms').update({ status: newStatus }).eq('id', id);
+    const primaryType = resolveRoomPrimaryType(room.id, room.room_type, roomMainTypesMap);
+    logHousekeepingAction({
+      roomId: room.id,
+      roomNo: room.room_no,
+      location: room.location,
+      roomType: room.room_type,
+      roomPrimaryType: primaryType,
+      action,
+      staffName,
+    });
+
+    const currentStatusLabel =
+      newStatus === "cleaning"
+        ? "กำลังทำความสะอาด"
+        : newStatus === "dirty"
+        ? "รอทำความสะอาด"
+        : "ว่าง";
+    await supabase
+      .from("rooms")
+      .update({ status: newStatus, current_status: currentStatusLabel })
+      .eq("id", room.id);
   };
 
   const handleTap = (room: Room) => {
     const now = Date.now();
     const lastTap = lastTapRef.current[room.id] || 0;
     const timeSinceLastTap = now - lastTap;
-    
-    // อัปเดตเวลาแตะล่าสุด
     lastTapRef.current[room.id] = now;
 
     if (timeSinceLastTap < 400 && timeSinceLastTap > 0) {
-      // ===== DOUBLE TAP =====
-      // ยกเลิก Single Tap Timer
-      if (tapTimeoutRef.current[room.id]) {
-        clearTimeout(tapTimeoutRef.current[room.id]);
+      if (tapTimeoutRef.current[room.id]) clearTimeout(tapTimeoutRef.current[room.id]);
+      if (room.status === "cleaning") {
+        updateStatus(room, "available", "done");
       }
-      
-      // ถ้าห้องกำลังทำความสะอาด (เหลือง) ให้เปลี่ยนเป็น ว่าง (เขียว)
-      if (room.status === 'cleaning') {
-        updateStatus(room.id, 'available');
-      }
-      
-      // รีเซ็ตเพื่อไม่ให้ทริกเกอร์ซ้ำ
       lastTapRef.current[room.id] = 0;
-      
     } else {
-      // ===== SINGLE TAP =====
-      // ตั้งเวลาหน่วงเพื่อรอดูว่าจะเป็น Double Tap หรือไม่
-      if (tapTimeoutRef.current[room.id]) {
-        clearTimeout(tapTimeoutRef.current[room.id]);
-      }
-      
+      if (tapTimeoutRef.current[room.id]) clearTimeout(tapTimeoutRef.current[room.id]);
       tapTimeoutRef.current[room.id] = setTimeout(() => {
-        // ถ้าเวลาผ่านไป 400ms และไม่มีการแตะครั้งที่ 2 -> ถือว่าเป็น Single Tap
-        if (room.status === 'dirty') {
-          const location = room.location;
-          const concurrentCount = rooms.filter(r => r.location === location && r.status === 'cleaning').length;
+        if (room.status === "dirty") {
+          const concurrentCount = rooms.filter(
+            r => r.location === room.location && r.status === "cleaning"
+          ).length;
           if (concurrentCount >= 3) {
-            alert(`พื้นที่ ${location || 'โซนนี้'} มีแม่บ้านกำลังทำความสะอาดครบ 2 ห้องแล้ว (โปรดกดเสร็จสิ้นห้องที่ทำเสร็จก่อน)`);
+            alert(
+              `พื้นที่ ${room.location || "โซนนี้"} มีแม่บ้านกำลังทำความสะอาดครบ 3 ห้องแล้ว (โปรดกดเสร็จสิ้นห้องที่ทำเสร็จก่อน)`
+            );
             return;
           }
-          updateStatus(room.id, 'cleaning'); // เปลี่ยนเป็นเหลือง
-        } else if (room.status === 'cleaning') {
-          updateStatus(room.id, 'dirty'); // เปลี่ยนกลับเป็นส้ม
+          updateStatus(room, "cleaning", "start");
+        } else if (room.status === "cleaning") {
+          updateStatus(room, "dirty", "cancel");
         }
       }, 400);
     }
   };
 
   if (loading) {
-    return <div className="flex items-center justify-center h-screen bg-slate-50"><p className="text-slate-500 font-bold">กำลังโหลดห้องพัก...</p></div>;
+    return (
+      <div className="flex items-center justify-center h-screen bg-slate-50">
+        <p className="text-slate-500 font-bold">กำลังโหลดห้องพัก...</p>
+      </div>
+    );
   }
 
-  // จัดกลุ่มตามสถานที่
+  // จัดกลุ่มตามสถานที่ (เรียงห้องด่วนขึ้นก่อน)
   const groupedRooms: { [key: string]: Room[] } = {};
-  rooms.forEach((room) => {
+  rooms.forEach(room => {
     const loc = room.location || "ไม่มีสถานที่";
     if (!groupedRooms[loc]) groupedRooms[loc] = [];
     groupedRooms[loc].push(room);
   });
+  Object.keys(groupedRooms).forEach(loc => {
+    groupedRooms[loc].sort((a, b) => Number(Boolean(b.incoming_today)) - Number(Boolean(a.incoming_today)));
+  });
 
   return (
-    <div className="min-h-screen bg-slate-100 p-4 font-sans touch-manipulation pb-20">
-      <div className="max-w-md mx-auto">
-        <header className="mb-6 text-center">
+    <div className="min-h-screen bg-slate-100 p-4 font-sans touch-manipulation pb-24">
+      <div className="max-w-md mx-auto space-y-4">
+        <header className="text-center space-y-2">
           <h1 className="text-2xl font-black text-slate-800">จัดการทำความสะอาด 🧹</h1>
-          <p className="text-sm text-slate-500 mt-1">
-            แตะ 1 ครั้ง: เริ่มทำความสะอาด / ยกเลิก<br/>
-            แตะ 2 ครั้งติดกัน (เฉพาะห้องสีเหลือง): พร้อมขาย
+          <div className="flex items-center justify-center gap-2 flex-wrap">
+            {staffName && (
+              <span className="text-xs font-bold bg-white border border-slate-200 px-2.5 py-1 rounded-full text-slate-700">
+                👤 {staffName}
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={toggleSound}
+              className={`text-xs font-black px-3 py-1 rounded-full border transition-all active:scale-95 ${
+                soundEnabled
+                  ? "bg-emerald-600 text-white border-emerald-600 shadow-xs"
+                  : "bg-amber-50 text-amber-800 border-amber-300"
+              }`}
+            >
+              {soundEnabled ? "🔔 เสียง+สั่นแจ้งเตือน: เปิดอยู่" : "🔕 แตะเพื่อเปิดเสียง+สั่นแจ้งเตือน"}
+            </button>
+          </div>
+          <p className="text-xs text-slate-500">
+            แตะ 1 ครั้ง: เริ่มทำ / ยกเลิก • แตะ 2 ครั้งติดกัน (สีเหลือง): เสร็จพร้อมขาย
           </p>
         </header>
+
+        {/* แถบด่วน: ห้องที่รอแม่บ้านตรวจก่อนเช็คเอาท์ */}
+        {pendingInspections.length > 0 && (
+          <div className="bg-purple-700 text-white rounded-2xl p-3.5 shadow-lg space-y-2 border-2 border-purple-300">
+            <div className="flex items-center justify-between">
+              <span className="font-black text-sm flex items-center gap-1.5">
+                <span className="animate-bounce inline-block">🔔</span>
+                รอตรวจห้องก่อนเช็คเอาท์ ({pendingInspections.length} ห้อง)
+              </span>
+              <span className="text-[10px] bg-white/20 px-2 py-0.5 rounded-full font-bold">ด่วน</span>
+            </div>
+            <div className="space-y-1.5">
+              {pendingInspections.map(insp => (
+                <button
+                  key={insp.id}
+                  type="button"
+                  onClick={() => setActiveInspection(insp)}
+                  className="w-full bg-white hover:bg-purple-50 text-slate-900 rounded-xl px-3.5 py-2.5 flex items-center justify-between shadow-xs active:scale-98 transition-all"
+                >
+                  <div className="text-left">
+                    <div className="font-black text-base text-purple-900">
+                      🔍 ห้อง {insp.room_no}
+                      {insp.location && (
+                        <span className="ml-1.5 text-xs font-bold text-slate-500">({insp.location})</span>
+                      )}
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      เรียกโดย {insp.requested_by || "ฟรอนต์"} •{" "}
+                      {new Date(insp.requested_at).toLocaleTimeString("th-TH", {
+                        hour: "2-digit",
+                        minute: "2-digit",
+                      })}{" "}
+                      น.
+                    </div>
+                  </div>
+                  <span className="px-3 py-1.5 rounded-lg bg-purple-600 text-white font-black text-xs shrink-0">
+                    ส่งผลตรวจ ▶
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
 
         {rooms.length === 0 ? (
           <div className="bg-white rounded-2xl p-8 text-center shadow-sm border border-slate-200">
@@ -141,42 +317,85 @@ export default function HousekeepingPage() {
             <p className="text-slate-500 mt-2">ทุกห้องสะอาดเรียบร้อยแล้ว!</p>
           </div>
         ) : (
-          <div className="space-y-6">
+          <div className="space-y-5">
             {Object.keys(groupedRooms).map(location => (
               <div key={location} className="bg-white rounded-2xl p-4 shadow-sm border border-slate-200">
-                <h2 className="text-lg font-bold text-slate-800 mb-4 border-b pb-2">{location}</h2>
+                <h2 className="text-lg font-bold text-slate-800 mb-3 border-b pb-2">{location}</h2>
                 <div className="grid grid-cols-2 gap-3">
-                  {groupedRooms[location].map(room => (
-                    <button
-                      key={room.id}
-                      onClick={() => handleTap(room)}
-                      className={`
-                        relative w-full aspect-square flex flex-col items-center justify-center rounded-2xl border-4 transition-all active:scale-95 select-none
-                        ${room.status === 'dirty' 
-                          ? 'bg-orange-50 border-orange-400 text-orange-700 shadow-md' 
-                          : 'bg-yellow-100 border-yellow-400 text-yellow-800 shadow-md animate-pulse'
-                        }
-                      `}
-                    >
-                      <span className="text-4xl font-black tracking-tighter mb-1">
-                        {room.room_no}
-                      </span>
-                      <span className="text-sm font-bold opacity-80">
-                        {room.status === 'dirty' ? 'รอทำความสะอาด' : 'กำลังทำความสะอาด'}
-                      </span>
-                      {room.status === 'cleaning' && (
-                        <div className="absolute top-2 right-2 flex gap-1">
-                           <span className="w-2 h-2 rounded-full bg-yellow-500 animate-ping"></span>
-                        </div>
-                      )}
-                    </button>
-                  ))}
+                  {groupedRooms[location].map(room => {
+                    const isHouse = isHousePrimaryType(resolveRoomPrimaryType(room.id, room.room_type, roomMainTypesMap));
+                    return (
+                      <button
+                        key={room.id}
+                        type="button"
+                        onClick={() => handleTap(room)}
+                        className={`relative w-full aspect-square flex flex-col items-center justify-center rounded-2xl border-4 transition-all active:scale-95 select-none ${
+                          room.status === "dirty"
+                            ? "bg-orange-50 border-orange-400 text-orange-700 shadow-md"
+                            : "bg-yellow-100 border-yellow-400 text-yellow-800 shadow-md"
+                        } ${room.incoming_today ? "ring-4 ring-rose-300 border-rose-500" : ""}`}
+                      >
+                        {room.incoming_today && (
+                          <span className="absolute top-2 left-2 bg-rose-600 text-white text-[10px] font-black px-1.5 py-0.5 rounded animate-pulse">
+                            🚨 ด่วน! มีจอง
+                          </span>
+                        )}
+                        {isHouse && (
+                          <span className="absolute bottom-2 left-2 bg-white/80 text-slate-700 text-[10px] font-bold px-1.5 py-0.5 rounded">
+                            🏠 30 น.
+                          </span>
+                        )}
+                        <span className="text-4xl font-black tracking-tighter mb-1">{room.room_no}</span>
+                        <span className="text-sm font-bold opacity-85">
+                          {room.status === "dirty" ? "รอทำความสะอาด" : "กำลังทำความสะอาด"}
+                        </span>
+                        {room.status === "cleaning" && (
+                          <>
+                            <div className="absolute top-2 right-2 flex gap-1">
+                              <span className="w-2.5 h-2.5 rounded-full bg-yellow-500 animate-ping" />
+                            </div>
+                            <span
+                              role="button"
+                              onClick={e => {
+                                e.stopPropagation();
+                                setNoteRoom({ id: room.id, room_no: room.room_no });
+                              }}
+                              className="absolute bottom-2 right-2 bg-white/95 border border-slate-300 text-slate-800 text-xs font-bold px-2 py-1 rounded-lg shadow-xs"
+                              title="ถ่ายรูป/หมายเหตุ/ของลืม"
+                            >
+                              📷 รูป
+                            </span>
+                          </>
+                        )}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
             ))}
           </div>
         )}
       </div>
+
+      {noteRoom && (
+        <CleaningNoteModal
+          roomId={noteRoom.id}
+          roomNo={noteRoom.room_no}
+          onClose={() => setNoteRoom(null)}
+        />
+      )}
+
+      {activeInspection && (
+        <RoomInspectionModal
+          inspection={activeInspection}
+          staffName={staffName}
+          onClose={() => setActiveInspection(null)}
+          onSaved={() => {
+            setActiveInspection(null);
+            fetchPendingInspections(false);
+          }}
+        />
+      )}
     </div>
   );
 }

@@ -11,11 +11,13 @@ import GuestReport from "./GuestReport";
 import AnomalyReport from "./AnomalyReport";
 import AnomalyHistory from "./AnomalyHistory";
 import HousekeepingOvertime from "./HousekeepingOvertime";
+import HousekeepingReport from "./HousekeepingReport";
 import ActivityLogView from "./ActivityLogView";
 
-type AuditTab = "daily" | "consolidation" | "booking" | "guest" | "anomaly" | "history" | "activity_log";
+type AuditTab = "daily" | "consolidation" | "booking" | "guest" | "housekeeping" | "anomaly" | "history" | "activity_log";
 
 const SECONDARY_TABS: { id: AuditTab; label: string }[] = [
+  { id: "housekeeping", label: "🧹 รายงานทำความสะอาดแม่บ้าน" },
   { id: "booking", label: "📅 รายงานการจอง" },
   { id: "guest", label: "👤 รายงานผู้เข้าพัก" },
   { id: "anomaly", label: "🚨 ความผิดปกติ" },
@@ -75,6 +77,7 @@ export default function AuditPage() {
         (tabParam === "daily" ||
           tabParam === "consolidation" ||
           tabParam === "booking" ||
+          tabParam === "housekeeping" ||
           tabParam === "activity_log" ||
           tabParam === "guest" ||
           tabParam === "anomaly" ||
@@ -230,6 +233,7 @@ export default function AuditPage() {
         {activeTab === "daily" && canViewDaily && <DailyReport dateOffset={dateOffset} onChangeDateOffset={setDateOffset} />}
         {activeTab === "consolidation" && canViewConsolidation && <CashConsolidationView dateOffset={dateOffset} />}
         {activeTab === "booking" && canViewOthers && <BookingAdvanceReportView dateOffset={dateOffset} />}
+        {activeTab === "housekeeping" && canViewOthers && <HousekeepingReport dateOffset={dateOffset} />}
         {activeTab === "guest" && canViewOthers && <GuestReport dateOffset={dateOffset} />}
         {activeTab === "anomaly" && canViewOthers && <HousekeepingOvertime dateOffset={dateOffset} />}
         {activeTab === "anomaly" && canViewOthers && <AnomalyReport dateOffset={dateOffset} />}

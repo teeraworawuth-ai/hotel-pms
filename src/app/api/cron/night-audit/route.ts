@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { supabase } from '@/lib/supabase';
+import { cleanupOldHousekeepingData, HK_RETENTION_DAYS } from '@/lib/housekeeping';
 
 export async function POST(req: Request) {
   const url = new URL(req.url);
@@ -132,7 +133,22 @@ export async function POST(req: Request) {
       }
     }
 
-    return NextResponse.json({ success: true, posted: postedCount, message: `Night audit completed. Posted ${postedCount} charges.` });
+    // 4. ล้างข้อมูลและรูปถ่ายรายงานทำความสะอาดแม่บ้านที่เก่ากว่า 90 วัน (3 เดือน) อัตโนมัติ (เฉพาะรันจริงไม่ใช่โหมดจำลอง)
+    let hkCleanup = null;
+    if (!simulatedDate) {
+      try {
+        hkCleanup = await cleanupOldHousekeepingData(HK_RETENTION_DAYS);
+      } catch (e) {
+        console.warn('Housekeeping 90-day cleanup skipped:', e);
+      }
+    }
+
+    return NextResponse.json({
+      success: true,
+      posted: postedCount,
+      housekeepingCleanup: hkCleanup,
+      message: `Night audit completed. Posted ${postedCount} charges.`,
+    });
 
   } catch (err: any) {
     return NextResponse.json({ success: false, error: err.message }, { status: 500 });

@@ -5,6 +5,15 @@ import { supabase } from "@/lib/supabase";
 import { renderIcon } from "../components/RoomIcons";
 import RoomCheckinModal from "@/app/components/RoomCheckinModal";
 import CleaningNoteModal from "@/app/components/CleaningNoteModal";
+import RoomInspectionModal from "@/app/components/RoomInspectionModal";
+import { PrimaryRoomType } from "@/lib/earlyCheckin";
+import {
+  logHousekeepingAction,
+  playHousekeepingAlert,
+  resolveRoomPrimaryType,
+  RoomInspection,
+  unlockHousekeepingAudio,
+} from "@/lib/housekeeping";
 import { useSimulatedTime } from "@/contexts/SimulatedTimeContext";
 import { useShift } from "@/contexts/ShiftContext";
 import ShiftManager from "@/app/components/ShiftManager";
@@ -105,6 +114,12 @@ export default function CheckinPage() {
   const [selectedLocationFilter, setSelectedLocationFilter] = useState<string | null>(null);
   const [selectedRoom, setSelectedRoom] = useState<RoomStatus | null>(null);
   const [noteRoom, setNoteRoom] = useState<{ id: string; room_no: string } | null>(null);
+  const [roomMainTypesMap, setRoomMainTypesMap] = useState<Record<string, PrimaryRoomType>>({});
+  const [pendingInspections, setPendingInspections] = useState<RoomInspection[]>([]);
+  const [activeInspection, setActiveInspection] = useState<RoomInspection | null>(null);
+  const [hkSoundEnabled, setHkSoundEnabled] = useState(false);
+  const hkSoundRef = useRef(false);
+  const seenInspIdsRef = useRef<Set<string>>(new Set());
 
   const [viewMode, setViewMode] = useState<'grid' | 'map'>('grid');
   const [expandedKeyLocs, setExpandedKeyLocs] = useState<Record<string, boolean>>({});
@@ -124,18 +139,94 @@ export default function CheckinPage() {
   const tapTimeoutRef = useRef<{ [key: string]: NodeJS.Timeout }>({});
   const didAutoSelectPrimaryRef = useRef(false);
 
-  // บันทึกประวัติแม่บ้าน (ไม่บล็อกการเปลี่ยนสถานะห้องหากล้มเหลว)
+  // บันทึกประวัติแม่บ้าน (ส่งชื่อผู้ทำ + ประเภทห้อง + เกณฑ์เวลา 15/30 นาทีอัตโนมัติ)
   const logHousekeeping = async (room: RoomStatus, action: 'start' | 'done' | 'cancel') => {
+    const actor = currentUser?.name || authUser?.name || activeShift?.staff_name || null;
+    const primaryType = resolveRoomPrimaryType(room.id, room.room_type, roomMainTypesMap);
+    await logHousekeepingAction({
+      roomId: room.id,
+      roomNo: room.room_no,
+      location: room.location || null,
+      roomType: room.room_type,
+      roomPrimaryType: primaryType,
+      action,
+      staffName: actor,
+    });
+  };
+
+  // โหลด room_main_types + ฟังคำขอตรวจห้องก่อนเช็คเอาท์ (Real-time + เสียง+สั่นแจ้งเตือนแม่บ้าน)
+  useEffect(() => {
     try {
-      if (action === 'start') {
-        await supabase.from('housekeeping_logs').insert({ room_id: room.id, room_no: room.room_no, location: room.location || null, status: 'cleaning' });
-      } else {
-        const { data } = await supabase.from('housekeeping_logs').select('id').eq('room_id', room.id).eq('status', 'cleaning').order('started_at', { ascending: false }).limit(1);
-        if (data && data[0]) {
-          await supabase.from('housekeeping_logs').update({ status: action === 'done' ? 'done' : 'cancelled', finished_at: new Date().toISOString() }).eq('id', data[0].id);
-        }
+      const saved = localStorage.getItem('hk_sound_enabled');
+      if (saved === '1') {
+        setHkSoundEnabled(true);
+        hkSoundRef.current = true;
       }
-    } catch (e) { console.warn('housekeeping log failed', e); }
+    } catch {}
+
+    supabase
+      .from('system_settings')
+      .select('value')
+      .eq('key', 'room_main_types')
+      .maybeSingle()
+      .then(({ data }) => {
+        if (data?.value) setRoomMainTypesMap(data.value as Record<string, PrimaryRoomType>);
+      });
+
+    const loadPending = async (allowAlert: boolean) => {
+      try {
+        const { data, error } = await supabase
+          .from('room_inspections')
+          .select('*')
+          .eq('status', 'pending')
+          .order('requested_at', { ascending: true });
+        if (error || !data) return;
+        const rows = data as RoomInspection[];
+        if (allowAlert && hkSoundRef.current) {
+          if (rows.some(r => !seenInspIdsRef.current.has(r.id))) {
+            playHousekeepingAlert('inspect');
+          }
+        }
+        seenInspIdsRef.current = new Set(rows.map(r => r.id));
+        setPendingInspections(rows);
+      } catch {}
+    };
+
+    loadPending(false);
+
+    const inspChannel = supabase
+      .channel('checkin-room-inspections')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'room_inspections' }, (payload: any) => {
+        if (payload?.eventType === 'INSERT' && payload?.new?.status === 'pending' && hkSoundRef.current) {
+          playHousekeepingAlert('inspect');
+        }
+        loadPending(false);
+      })
+      .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'rooms' }, (payload: any) => {
+        if (hkSoundRef.current && payload?.new?.status === 'dirty' && payload?.old?.status !== 'dirty') {
+          playHousekeepingAlert('urgent');
+        }
+      })
+      .subscribe();
+
+    const poll = setInterval(() => loadPending(true), 20000);
+    return () => {
+      clearInterval(poll);
+      supabase.removeChannel(inspChannel);
+    };
+  }, []);
+
+  const toggleHkSound = async () => {
+    const next = !hkSoundEnabled;
+    if (next) {
+      await unlockHousekeepingAudio();
+      playHousekeepingAlert('urgent');
+    }
+    setHkSoundEnabled(next);
+    hkSoundRef.current = next;
+    try {
+      localStorage.setItem('hk_sound_enabled', next ? '1' : '0');
+    } catch {}
   };
 
   const handleRoomClick = async (room: RoomStatus) => {
@@ -1454,6 +1545,20 @@ export default function CheckinPage() {
                     <span>{showUnpaidSummary ? "▲" : "▼"}</span>
                   </button>
                 )}
+                {(isHousekeeper || isManagerOrAdmin || authUser?.can_clean || activeShift?.can_clean) && dateOffset === 0 && (
+                  <button
+                    type="button"
+                    onClick={toggleHkSound}
+                    title="เปิด/ปิดเสียงกระดิ่งและสั่นแจ้งเตือนเมื่อมีห้องรอตรวจหรือห้องต้องรีบทำความสะอาด"
+                    className={`flex items-center gap-1 px-2 py-0.5 text-[10.5px] font-bold rounded-lg border transition-colors ${
+                      hkSoundEnabled
+                        ? 'bg-emerald-600 text-white border-emerald-600 shadow-2xs'
+                        : 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
+                    }`}
+                  >
+                    {hkSoundEnabled ? '🔔เสียงแจ้งเตือน' : '🔕เปิดเสียง'}
+                  </button>
+                )}
                 {isManagerOrAdmin && dateOffset === 0 && rooms.some(r => r.status === 'dirty') && (
                   <button 
                     onClick={handleCleanAllDirtyRooms}
@@ -1477,6 +1582,38 @@ export default function CheckinPage() {
                     ผัง
                   </button>
                 </div>
+              </div>
+            </div>
+          )}
+
+          {/* แถบด่วน: ห้องที่รอแม่บ้านตรวจสอบก่อนเช็คเอาท์ (Real-time) */}
+          {dateOffset === 0 && pendingInspections.length > 0 && (
+            <div className="bg-purple-700 text-white rounded-xl px-3 py-2 shadow-md border border-purple-400 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-black">
+                <span className="animate-bounce inline-block">🔔</span>
+                <span>รอตรวจห้องก่อนเช็คเอาท์ ({pendingInspections.length} ห้อง):</span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {pendingInspections.map(insp => (
+                  <button
+                    key={insp.id}
+                    type="button"
+                    onClick={() => setActiveInspection(insp)}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white hover:bg-purple-50 text-purple-900 text-xs font-black shadow-2xs active:scale-95 transition-all cursor-pointer"
+                  >
+                    <span>🔍 ห้อง {insp.room_no}{insp.location ? ` (${insp.location})` : ''}</span>
+                    <span className="bg-purple-600 text-white text-[10px] px-1.5 py-0.5 rounded">ส่งผลตรวจ</span>
+                  </button>
+                ))}
+                {(isHousekeeper || authUser?.can_clean || activeShift?.can_clean) && !hkSoundEnabled && (
+                  <button
+                    type="button"
+                    onClick={toggleHkSound}
+                    className="px-2 py-1 rounded-lg bg-amber-300 text-amber-950 text-[10.5px] font-black cursor-pointer"
+                  >
+                    🔕 เปิดเสียง+สั่น
+                  </button>
+                )}
               </div>
             </div>
           )}
@@ -1679,6 +1816,20 @@ export default function CheckinPage() {
                             title="มีคิวจองเข้าพักวันนี้ — รีบทำความสะอาดด่วน!"
                           >
                             ด่วน!
+                          </span>
+                        )}
+                        {dateOffset === 0 && room.status === 'occupied' && pendingInspections.some(p => p.room_id === room.id) && (
+                          <span
+                            role="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              const hit = pendingInspections.find(p => p.room_id === room.id);
+                              if (hit) setActiveInspection(hit);
+                            }}
+                            className="absolute top-[2px] left-[2px] z-40 bg-purple-600 text-white text-[7px] sm:text-[8.5px] font-black px-1 py-[1px] rounded leading-none shadow-xs animate-pulse cursor-pointer"
+                            title="กำลังรอแม่บ้านตรวจห้องก่อนเช็คเอาท์ — แตะเพื่อส่งผลตรวจ"
+                          >
+                            🔍ตรวจ
                           </span>
                         )}
                         {/* Left Section (Details) */}
@@ -2034,6 +2185,22 @@ export default function CheckinPage() {
       )}
       {noteRoom && (
         <CleaningNoteModal roomId={noteRoom.id} roomNo={noteRoom.room_no} onClose={() => setNoteRoom(null)} />
+      )}
+      {activeInspection && (
+        <RoomInspectionModal
+          inspection={activeInspection}
+          staffName={effectiveUser?.name || activeShift?.staff_name || null}
+          onClose={() => setActiveInspection(null)}
+          onSaved={async () => {
+            setActiveInspection(null);
+            const { data } = await supabase
+              .from('room_inspections')
+              .select('*')
+              .eq('status', 'pending')
+              .order('requested_at', { ascending: true });
+            if (data) setPendingInspections(data as RoomInspection[]);
+          }}
+        />
       )}
 
       {/* Modal ยืนยัน PIN สำหรับ Admin/Manager: ตัดรอบข้ามวัน (Close Day) หรือ รีเซ็ตระบบเป็น 0 ทุกสถานที่ */}

@@ -8,9 +8,10 @@ type LedgerTransaction = { id: string, category: string, amount: number, created
 import { useSimulatedTime } from "@/contexts/SimulatedTimeContext";
 import BillingModal from "./BillingModal";
 import CheckoutSummaryModal from "./CheckoutSummaryModal";
-import TransferTimePicker from "./TransferTimePicker";
+import TransferTimePicker, { formatDateTimeLocal } from "./TransferTimePicker";
 import { useShift } from "@/contexts/ShiftContext";
 import { logActivity, fetchActivityLogs, ActivityLogEntry, ACTIVITY_ACTION_LABELS } from "@/lib/activityLog";
+import { logHousekeepingAction } from "@/lib/housekeeping";
 import SignaturePad, { SignaturePadHandle } from "./SignaturePad";
 import {
   PrimaryRoomType,
@@ -3194,6 +3195,10 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
           current_status: isCancelling ? 'ว่าง' : 'รอทำความสะอาด'
         })
         .eq('id', room.id);
+      if (!isCancelling) {
+        // บันทึกเวลาเริ่มรอทำความสะอาด (dirty_at) เพื่อคำนวณเวลารอแม่บ้าน (ไม่บล็อกหากยังไม่มีคอลัมน์)
+        supabase.from('rooms').update({ dirty_at: new Date().toISOString() }).eq('id', room.id).then(() => {});
+      }
     }
 
     // 2. อัปเดตตาราง Bookings (ตั้งสถานะเป็น checked_out หรือ cancelled ถ้าเป็นอนาคตหรือการยกเลิก)
@@ -3337,6 +3342,7 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
               current_status: 'รอทำความสะอาด'
             })
             .eq('id', m.roomId);
+          supabase.from('rooms').update({ dirty_at: nowIso }).eq('id', m.roomId).then(() => {});
         }
         await supabase
           .from('bookings')
@@ -3709,6 +3715,15 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
 
   const handleClean = async () => {
     setLoading(true);
+    await logHousekeepingAction({
+      roomId: room.id,
+      roomNo: room.room_no,
+      location: room.location || null,
+      roomType: room.room_type,
+      roomPrimaryType,
+      action: 'done',
+      staffName: actorName,
+    });
     await supabase
       .from('rooms')
       .update({
@@ -5573,7 +5588,11 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
                         <button
                           type="button"
                           disabled={isCrossLocation}
-                          onClick={() => !isCrossLocation && setPaymentMethod('cash')}
+                          onClick={() => {
+                            if (isCrossLocation) return;
+                            setPaymentMethod('cash');
+                            setPaymentTime('');
+                          }}
                           title={isCrossLocation ? 'ห้ามรับเงินสดข้ามสถานที่' : 'ชำระด้วยเงินสด'}
                           className={`py-2 px-1.5 rounded-xl text-xs font-bold flex flex-col items-center justify-center gap-0.5 border transition-all ${
                             isCrossLocation
@@ -5588,7 +5607,12 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
                         </button>
                         <button
                           type="button"
-                          onClick={() => setPaymentMethod('transfer')}
+                          onClick={() => {
+                            if (paymentMethod !== 'transfer') {
+                              setPaymentTime(formatDateTimeLocal(getNow()));
+                            }
+                            setPaymentMethod('transfer');
+                          }}
                           className={`py-2 px-1.5 rounded-xl text-xs font-bold flex items-center justify-center gap-1 border transition-all ${
                             paymentMethod === 'transfer'
                               ? 'bg-blue-50 border-blue-500 text-blue-700 shadow-xs'
@@ -5599,7 +5623,12 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
                         </button>
                         <button
                           type="button"
-                          onClick={() => setPaymentMethod('credit')}
+                          onClick={() => {
+                            if (paymentMethod !== 'credit') {
+                              setPaymentTime(formatDateTimeLocal(getNow()));
+                            }
+                            setPaymentMethod('credit');
+                          }}
                           className={`py-2 px-1.5 rounded-xl text-xs font-bold flex items-center justify-center gap-1 border transition-all ${
                             paymentMethod === 'credit'
                               ? 'bg-purple-50 border-purple-500 text-purple-700 shadow-xs'
@@ -5610,7 +5639,10 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
                         </button>
                         <button
                           type="button"
-                          onClick={() => setPaymentMethod('none')}
+                          onClick={() => {
+                            setPaymentMethod('none');
+                            setPaymentTime('');
+                          }}
                           className={`py-2 px-1.5 rounded-xl text-xs font-bold flex items-center justify-center gap-1 border transition-all ${
                             paymentMethod === 'none'
                               ? 'bg-amber-50 border-amber-500 text-amber-800 shadow-xs'
@@ -5650,7 +5682,10 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
                               <button
                                 key={bank}
                                 type="button"
-                                onClick={() => setSelectedBank(bank)}
+                                onClick={() => {
+                                  setSelectedBank(bank);
+                                  if (!paymentTime) setPaymentTime(formatDateTimeLocal(getNow()));
+                                }}
                                 className={`px-2.5 py-1 rounded-lg text-xs font-black border transition-all ${
                                   selectedBank === bank
                                     ? 'bg-blue-600 text-white border-blue-600 shadow-xs'
@@ -6429,18 +6464,58 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
                       );
                     }
                     return (
-                      <button 
-                        onClick={() => {
-                          if (room.status === 'occupied' && dateOffset === 0 && room.booking_id) {
-                            setShowCheckoutSummary(true);
-                          } else {
-                            handleCheckOut();
-                          }
-                        }} disabled={loading}
-                        className="w-full py-4 text-white font-bold rounded-xl text-lg bg-red-500 hover:bg-red-600 shadow-red-500/20 shadow-lg transition-all active:scale-95 flex items-center justify-center gap-2"
-                      >
-                        {room.status === 'reserved' ? '❌ ยกเลิกการจอง' : '👋 Check-out ทันที'}
-                      </button>
+                      <div className="space-y-2">
+                        {room.status === 'occupied' && dateOffset === 0 && room.booking_id && (
+                          <button
+                            type="button"
+                            disabled={loading}
+                            onClick={async () => {
+                              try {
+                                const { data: existing } = await supabase
+                                  .from('room_inspections')
+                                  .select('id, status')
+                                  .eq('booking_id', room.booking_id)
+                                  .eq('status', 'pending')
+                                  .limit(1);
+                                if (existing && existing.length > 0) {
+                                  alert(`🔔 ส่งแจ้งเตือนตรวจห้อง ${room.room_no} ไปหาแม่บ้านแล้วครับ (กำลังรอผลตรวจ)`);
+                                  return;
+                                }
+                                const { error: inspErr } = await supabase.from('room_inspections').insert({
+                                  room_id: room.id,
+                                  room_no: room.room_no,
+                                  location: room.location || null,
+                                  booking_id: room.booking_id,
+                                  status: 'pending',
+                                  requested_by: actorName,
+                                });
+                                if (inspErr) {
+                                  alert('ยังไม่ได้เปิดใช้งานตารางตรวจห้อง (กรุณารันไฟล์ upgrade_housekeeping_v2.sql ใน Supabase ก่อน)\n\nรายละเอียด: ' + inspErr.message);
+                                  return;
+                                }
+                                alert(`🔔 ส่งเสียง+สั่นแจ้งเตือนแม่บ้านให้ตรวจห้อง ${room.room_no} เรียบร้อยแล้ว!`);
+                              } catch (e: any) {
+                                alert('ไม่สามารถส่งแจ้งเตือนได้: ' + (e?.message || 'ไม่ทราบสาเหตุ'));
+                              }
+                            }}
+                            className="w-full py-2.5 text-purple-800 bg-purple-50 hover:bg-purple-100 border-2 border-purple-300 font-black rounded-xl text-sm transition-all active:scale-95 flex items-center justify-center gap-1.5"
+                          >
+                            🔔 เรียกแม่บ้านตรวจห้องก่อนเช็คเอาท์
+                          </button>
+                        )}
+                        <button 
+                          onClick={() => {
+                            if (room.status === 'occupied' && dateOffset === 0 && room.booking_id) {
+                              setShowCheckoutSummary(true);
+                            } else {
+                              handleCheckOut();
+                            }
+                          }} disabled={loading}
+                          className="w-full py-4 text-white font-bold rounded-xl text-lg bg-red-500 hover:bg-red-600 shadow-red-500/20 shadow-lg transition-all active:scale-95 flex items-center justify-center gap-2"
+                        >
+                          {room.status === 'reserved' ? '❌ ยกเลิกการจอง' : '👋 Check-out ทันที'}
+                        </button>
+                      </div>
                     );
                   })()}
               </div>
@@ -6462,6 +6537,15 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
                 <button 
                   onClick={async () => {
                     setLoading(true);
+                    await logHousekeepingAction({
+                      roomId: room.id,
+                      roomNo: room.room_no,
+                      location: room.location || null,
+                      roomType: room.room_type,
+                      roomPrimaryType,
+                      action: 'start',
+                      staffName: actorName,
+                    });
                     await supabase.from('rooms').update({ status: 'cleaning', current_status: 'กำลังทำความสะอาด' }).eq('id', room.id);
                     setLoading(false);
                     onUpdate();
@@ -6499,6 +6583,7 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
         <CheckoutSummaryModal
           roomId={room.id}
           roomNo={room.room_no}
+          roomLocation={room.location || null}
           bookingId={room.booking_id}
           onClose={() => setShowCheckoutSummary(false)}
           onConfirmed={() => { setShowCheckoutSummary(false); handleCheckOut(true); }}

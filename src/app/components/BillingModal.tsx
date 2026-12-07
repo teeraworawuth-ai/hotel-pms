@@ -5,7 +5,7 @@ import { useSimulatedTime } from '@/contexts/SimulatedTimeContext';
 import { computeDeposit } from '@/lib/depositMath';
 import { logActivity } from '@/lib/activityLog';
 import FolioReceiptModal from './FolioReceiptModal';
-import TransferTimePicker from './TransferTimePicker';
+import TransferTimePicker, { formatDateTimeLocal } from './TransferTimePicker';
 
 type PosItem = { id: string, name: string, default_price: number };
 type Transaction = { id: string, shift_id?: string | null, transaction_type: string, category: string, amount: number, created_at: string, staff_name: string, notes?: string };
@@ -2744,7 +2744,15 @@ export default function BillingModal({ roomId, roomNo, bookingId, onClose, onSuc
                     <input 
                       type="number" 
                       value={payTransfer} 
-                      onChange={e => setPayTransfer(e.target.value === '' ? '' : Number(e.target.value))}
+                      onChange={e => {
+                        const v = e.target.value === '' ? '' : Number(e.target.value);
+                        if (Number(v) > 0 && Number(payTransfer) <= 0 && !paymentTime) {
+                          setPaymentTime(formatDateTimeLocal(new Date()));
+                        } else if ((!v || Number(v) <= 0) && Number(payCredit) <= 0) {
+                          setPaymentTime('');
+                        }
+                        setPayTransfer(v);
+                      }}
                       className="flex-1 border-0 bg-transparent p-2 text-right text-base font-black text-emerald-700 focus:ring-0 outline-none" 
                       placeholder="0.00"
                     />
@@ -2758,7 +2766,10 @@ export default function BillingModal({ roomId, roomNo, bookingId, onClose, onSuc
                           <button
                             key={bank}
                             type="button"
-                            onClick={() => setSelectedBank(bank)}
+                            onClick={() => {
+                              setSelectedBank(bank);
+                              if (!paymentTime) setPaymentTime(formatDateTimeLocal(new Date()));
+                            }}
                             className={`px-2.5 py-1 rounded-lg text-xs font-black border transition-all ${
                               selectedBank === bank
                                 ? 'bg-blue-600 text-white border-blue-600 shadow-xs'
