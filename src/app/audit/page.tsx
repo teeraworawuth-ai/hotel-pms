@@ -35,19 +35,27 @@ export default function AuditPage() {
   const [canViewDaily, setCanViewDaily] = useState<boolean>(true);
   const [canViewConsolidation, setCanViewConsolidation] = useState<boolean>(true);
   const [canViewOthers, setCanViewOthers] = useState<boolean>(true);
+  const [isSupervisorCheckinOnly, setIsSupervisorCheckinOnly] = useState<boolean>(false);
 
   useEffect(() => {
     if (typeof window !== "undefined") {
       let allowDaily = true;
       let allowConsol = true;
       let allowOthers = true;
+      let supCheckinOnly = false;
       try {
         const saved = localStorage.getItem("auth_user");
         if (saved) {
           const parsed = JSON.parse(saved);
           const role = String(parsed?.role || "staff").toLowerCase();
           const perms = resolveEffectivePermissions(role, parsed?.permissions);
-          allowDaily = perms.auditDaily;
+          if (role === "supervisor") {
+            // ผู้ดูแล / ผู้ตรวจสอบ: เปิดให้ดูรายงานการเงินได้เฉพาะ "ตารางเช็คอิน" เสมอ (ซ่อนส่วนส่งเงินสด/สรุปด้านบน)
+            allowDaily = true;
+            supCheckinOnly = true;
+          } else {
+            allowDaily = perms.auditDaily;
+          }
           allowConsol = perms.auditConsolidation;
           allowOthers = perms.auditOtherReports;
         }
@@ -56,6 +64,7 @@ export default function AuditPage() {
       setCanViewDaily(allowDaily);
       setCanViewConsolidation(allowConsol);
       setCanViewOthers(allowOthers);
+      setIsSupervisorCheckinOnly(supCheckinOnly);
 
       const params = new URLSearchParams(window.location.search);
       const tabParam = params.get("tab") as AuditTab | null;
@@ -131,7 +140,7 @@ export default function AuditPage() {
               activeTab === "daily" ? "bg-emerald-600 text-white shadow-xs" : "text-slate-700 hover:bg-slate-50"
             }`}
           >
-            📊 รายงานเงินสดประจำวัน
+            {isSupervisorCheckinOnly ? "📋 รายงานการเงิน (ตารางเช็คอิน)" : "📊 รายงานเงินสดประจำวัน"}
           </button>
         )}
 

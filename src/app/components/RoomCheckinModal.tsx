@@ -9,9 +9,16 @@ import { useSimulatedTime } from "@/contexts/SimulatedTimeContext";
 import BillingModal from "./BillingModal";
 import CheckoutSummaryModal from "./CheckoutSummaryModal";
 import TransferTimePicker, { formatDateTimeLocal } from "./TransferTimePicker";
+import SlipScanResultBox, { recordUsedSlipRef, scanSlipFile } from "./SlipScanResultBox";
+import { SlipScanResult } from "@/lib/thaiSlip";
 import { useShift } from "@/contexts/ShiftContext";
 import { logActivity, fetchActivityLogs, ActivityLogEntry, ACTIVITY_ACTION_LABELS } from "@/lib/activityLog";
-import { logHousekeepingAction } from "@/lib/housekeeping";
+import {
+  fetchStayoverMap,
+  logHousekeepingAction,
+  StayoverRoomState,
+  updateStayoverRoom,
+} from "@/lib/housekeeping";
 import SignaturePad, { SignaturePadHandle } from "./SignaturePad";
 import {
   PrimaryRoomType,
@@ -82,6 +89,16 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
   const displayDateStr = `${displayDate.getFullYear()}-${String(displayDate.getMonth() + 1).padStart(2, '0')}-${String(displayDate.getDate()).padStart(2, '0')}`;
   const [showBilling, setShowBilling] = useState(false);
   const [showCheckoutSummary, setShowCheckoutSummary] = useState(false);
+  const [stayoverState, setStayoverState] = useState<StayoverRoomState | null>(null);
+  const [stayoverSaving, setStayoverSaving] = useState(false);
+
+  useEffect(() => {
+    if (room.status === 'occupied' && dateOffset === 0) {
+      fetchStayoverMap(displayDateStr).then(map => setStayoverState(map[room.id] || null));
+    } else {
+      setStayoverState(null);
+    }
+  }, [room.id, room.status, dateOffset, displayDateStr]);
   const [newBookingId, setNewBookingId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [guestCount, setGuestCount] = useState<number | ''>(room.guest_count || 2);
@@ -493,6 +510,7 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
   const [showDailyDetails, setShowDailyDetails] = useState(false);
   const [discount, setDiscount] = useState<number | ''>('');
   const [isScanningSlip, setIsScanningSlip] = useState(false);
+  const [lastSlipResult, setLastSlipResult] = useState<SlipScanResult | null>(null);
   const [pastPayments, setPastPayments] = useState<LedgerTransaction[]>([]);
   const [staffName, setStaffName] = useState<string>(room.staff_name || operatorName || activeShift?.staff_name || '');
 
@@ -1761,32 +1779,41 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
 
   const handleScanSlip = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
-    
+
     setIsScanningSlip(true);
     try {
-      const formData = new FormData();
-      formData.append('slip', file);
-      
-      const res = await fetch('/api/ocr-slip', { method: 'POST', body: formData });
-      if (!res.ok) throw new Error('AI Error');
-      const data = await res.json();
-      
-      if (data.amount) {
-        setPayTransfer(Number(data.amount));
-        if (Number(data.amount) === totalToPay) {
-           setPayCash('');
-           setPayCredit('');
+      const data = await scanSlipFile(file);
+      setLastSlipResult(data);
+
+      if (data.matchedBankLabel && bankAccounts.includes(data.matchedBankLabel)) {
+        setSelectedBank(data.matchedBankLabel);
+      }
+      if (data.amount != null && data.amount > 0) {
+        if (isSplitPayment) {
+          setPayTransfer(Number(data.amount));
+          if (Number(data.amount) === totalToPay) {
+            setPayCash('');
+            setPayCredit('');
+          }
+        } else {
+          setPaymentMethod('transfer');
+          setPayTransfer(Number(data.amount));
         }
       }
       if (data.date && data.time) {
-        setPaymentTime(`${data.date}T${data.time}`);
+        setPaymentTime(`${data.date}T${data.time.slice(0, 5)}`);
       }
-      alert(`AI ดึงข้อมูลสำเร็จ!
-ธนาคาร: ${data.sender_bank || '-'}
-ยอดเงิน: ${data.amount || '-'}`);
-    } catch (err) {
-      alert('AI ไม่สามารถอ่านข้อมูลสลิปนี้ได้ หรือ API Error');
+      if (data.duplicateOf) {
+        alert(
+          `🚨 เตือนภัย: สลิปซ้ำ!\n\nรหัสอ้างอิง ${data.duplicateOf.ref} เคยถูกใช้รับชำระไปแล้ว\n• ยอด: ฿${Number(data.duplicateOf.amount || 0).toLocaleString()}\n• ห้อง: ${data.duplicateOf.roomNo || '-'}\n• โดย: ${data.duplicateOf.staffName || '-'}\n\nกรุณาตรวจสอบกับแอปธนาคารก่อนดำเนินการ!`
+        );
+      } else if (data.receiverStatus === 'mismatch' || data.qrBankMismatch) {
+        alert(`🚨 เตือนภัย: พบความผิดปกติบนสลิป!\n\n${data.warnings.join('\n')}`);
+      }
+    } catch (err: any) {
+      alert('ไม่สามารถอ่านข้อมูลสลิปนี้ได้: ' + (err?.message || 'API Error'));
     } finally {
       setIsScanningSlip(false);
     }
@@ -2316,6 +2343,15 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
         details: `${actionType === 'checkin' ? 'เช็คอิน' : 'จองห้องพัก'} ห้อง ${room.room_no} (${type === 'overnight' ? `ค้างคืน ${nights} คืน` : `ชั่วคราว ${hours} ชม.`}) ราคาค่าห้อง ฿${Number(actualPrice || 0).toLocaleString()}${keyDepositEnabled && Number(keyDepositAmount) > 0 ? ` + มัดจำ ฿${Number(keyDepositAmount).toLocaleString()}` : ''}${extrasDesc}${groupDesc}`
       });
       setNewBookingId(insertedBooking.id);
+      if (lastSlipResult?.ref_no && (paymentMethod === 'transfer' || Number(payTransfer) > 0)) {
+        await recordUsedSlipRef({
+          ref: lastSlipResult.ref_no,
+          amount: Number(lastSlipResult.amount || payTransfer || totalToPay || 0),
+          bank: selectedBank,
+          roomNo: room.room_no,
+          staffName: actorName,
+        });
+      }
       if (effectiveIsReservationForToday || dateOffset > 0) {
         onUpdate();
       } else {
@@ -5703,6 +5739,7 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
                               <input type="file" accept="image/*" className="hidden" onChange={handleScanSlip} disabled={isScanningSlip} />
                             </label>
                           </div>
+                          <SlipScanResultBox result={lastSlipResult} onClear={() => setLastSlipResult(null)} />
                         </div>
                       )}
 
@@ -5780,13 +5817,18 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
                         <button type="button" onClick={() => setPayCredit(totalToPay)} className="text-[10px] bg-slate-200 hover:bg-slate-300 px-2 py-1 rounded font-bold">เต็ม</button>
                       </div>
                       {(Number(payTransfer) > 0 || Number(payCredit) > 0) && (
-                        <div className="pt-1.5 border-t border-slate-200 flex items-center gap-2">
-                          <TransferTimePicker value={paymentTime} onChange={setPaymentTime} />
+                        <div className="pt-1.5 border-t border-slate-200 space-y-1.5">
+                          <div className="flex items-center gap-2">
+                            <TransferTimePicker value={paymentTime} onChange={setPaymentTime} />
+                            {Number(payTransfer) > 0 && (
+                              <label className="flex items-center gap-1 bg-blue-600 hover:bg-blue-700 text-white px-2.5 py-1 rounded-lg text-xs font-bold cursor-pointer transition-colors shadow-xs shrink-0">
+                                {isScanningSlip ? '⏳...' : '📷 สแกนสลิป'}
+                                <input type="file" accept="image/*" className="hidden" onChange={handleScanSlip} disabled={isScanningSlip} />
+                              </label>
+                            )}
+                          </div>
                           {Number(payTransfer) > 0 && (
-                            <label className="flex items-center gap-1 bg-blue-600 hover:bg-blue-700 text-white px-2.5 py-1 rounded-lg text-xs font-bold cursor-pointer transition-colors shadow-xs shrink-0">
-                              {isScanningSlip ? '⏳...' : '📷 สแกนสลิป'}
-                              <input type="file" accept="image/*" className="hidden" onChange={handleScanSlip} disabled={isScanningSlip} />
-                            </label>
+                            <SlipScanResultBox result={lastSlipResult} onClear={() => setLastSlipResult(null)} />
                           )}
                         </div>
                       )}
@@ -6091,6 +6133,71 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
           {(room.status === 'occupied' || room.status === 'reserved') && (
             <div className="space-y-6">
               <div className="mt-2 pt-4 border-t border-slate-200">
+                {room.status === 'occupied' && dateOffset === 0 && (
+                  <div className="mt-2 p-2.5 rounded-xl border border-blue-200 bg-blue-50/70 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="font-bold text-blue-950">
+                      {!stayoverState ? (
+                        <span>🧹 ทำความสะอาดระหว่างพัก (Stayover)</span>
+                      ) : stayoverState.status === 'requested' ? (
+                        <span className="text-orange-700">🧹 รอแม่บ้านทำระหว่างพัก{stayoverState.note ? ` (${stayoverState.note})` : ''}</span>
+                      ) : stayoverState.status === 'cleaning' ? (
+                        <span className="text-amber-800">🧹 แม่บ้านกำลังทำระหว่างพัก ({stayoverState.startedBy || 'แม่บ้าน'})</span>
+                      ) : (
+                        <span className="text-emerald-700">✨ ทำระหว่างพักวันนี้แล้ว ({stayoverState.doneBy || 'แม่บ้าน'} • รอบที่ {stayoverState.count || 1})</span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {(!stayoverState || stayoverState.status === 'done') && (
+                        <button
+                          type="button"
+                          disabled={stayoverSaving}
+                          onClick={async () => {
+                            const noteInput = window.prompt('หมายเหตุให้แม่บ้าน (ไม่บังคับ เช่น เปลี่ยนผ้าเช็ดตัว, เก็บขยะ):', '');
+                            if (noteInput === null) return;
+                            setStayoverSaving(true);
+                            try {
+                              const nextObj: StayoverRoomState = {
+                                status: 'requested',
+                                roomNo: room.room_no,
+                                location: room.location || null,
+                                bookingId: room.booking_id || null,
+                                requestedBy: actorName,
+                                requestedAt: new Date().toISOString(),
+                                note: noteInput.trim() || null,
+                                count: (stayoverState?.count || 0) + 1,
+                              };
+                              await updateStayoverRoom(displayDateStr, room.id, nextObj);
+                              setStayoverState(nextObj);
+                            } finally {
+                              setStayoverSaving(false);
+                            }
+                          }}
+                          className="px-2.5 py-1 rounded-lg bg-orange-500 hover:bg-orange-600 text-white font-black text-[11px] shadow-2xs disabled:opacity-50"
+                        >
+                          {stayoverState?.status === 'done' ? '🔁 ขอทำซ้ำวันนี้' : '🧹 แจ้งทำระหว่างพัก'}
+                        </button>
+                      )}
+                      {stayoverState?.status === 'requested' && (
+                        <button
+                          type="button"
+                          disabled={stayoverSaving}
+                          onClick={async () => {
+                            setStayoverSaving(true);
+                            try {
+                              await updateStayoverRoom(displayDateStr, room.id, null);
+                              setStayoverState(null);
+                            } finally {
+                              setStayoverSaving(false);
+                            }
+                          }}
+                          className="px-2 py-1 rounded-lg bg-white hover:bg-rose-50 text-rose-600 border border-rose-200 font-bold text-[11px]"
+                        >
+                          ✕ ยกเลิกคำขอ
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
                 {room.status === 'occupied' && dateOffset === 0 && !isChangingRoom && (
                   <button 
                     onClick={() => { setIsChangingRoom(true); fetchAvailableRooms(); }}

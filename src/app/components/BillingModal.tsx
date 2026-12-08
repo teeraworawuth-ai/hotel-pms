@@ -6,6 +6,8 @@ import { computeDeposit } from '@/lib/depositMath';
 import { logActivity } from '@/lib/activityLog';
 import FolioReceiptModal from './FolioReceiptModal';
 import TransferTimePicker, { formatDateTimeLocal } from './TransferTimePicker';
+import SlipScanResultBox, { recordUsedSlipRef, scanSlipFile } from './SlipScanResultBox';
+import { SlipScanResult } from '@/lib/thaiSlip';
 
 type PosItem = { id: string, name: string, default_price: number };
 type Transaction = { id: string, shift_id?: string | null, transaction_type: string, category: string, amount: number, created_at: string, staff_name: string, notes?: string };
@@ -72,6 +74,7 @@ export default function BillingModal({ roomId, roomNo, bookingId, onClose, onSuc
   const [payTransfer, setPayTransfer] = useState<number | ''>('');
   const [payCredit, setPayCredit] = useState<number | ''>('');
   const [paymentTime, setPaymentTime] = useState<string>('');
+  const [lastSlipResult, setLastSlipResult] = useState<SlipScanResult | null>(null);
   const [isScanningSlip, setIsScanningSlip] = useState(false);
   const [bankAccounts, setBankAccounts] = useState<string[]>(['SCB', 'KBANK']);
   const [selectedBank, setSelectedBank] = useState<string>('SCB');
@@ -1286,24 +1289,32 @@ export default function BillingModal({ roomId, roomNo, bookingId, onClose, onSuc
 
   const handleScanSlip = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
-    
+
     setIsScanningSlip(true);
     try {
-      const formData = new FormData();
-      formData.append('slip', file);
-      
-      const res = await fetch('/api/ocr-slip', { method: 'POST', body: formData });
-      if (!res.ok) throw new Error('AI Error');
-      const data = await res.json();
-      
-      if (data.amount) setPayTransfer(Number(data.amount));
-      if (data.date && data.time) {
-        setPaymentTime(`${data.date}T${data.time}`);
+      const data = await scanSlipFile(file);
+      setLastSlipResult(data);
+
+      if (data.matchedBankLabel && bankAccounts.includes(data.matchedBankLabel)) {
+        setSelectedBank(data.matchedBankLabel);
       }
-      alert(`AI ดึงข้อมูลสำเร็จ!\nธนาคาร: ${data.sender_bank || '-'}\nยอดเงิน: ${data.amount || '-'}`);
-    } catch (err) {
-      alert('AI ไม่สามารถอ่านข้อมูลสลิปนี้ได้ หรือ API Error');
+      if (data.amount != null && data.amount > 0) {
+        setPayTransfer(Number(data.amount));
+      }
+      if (data.date && data.time) {
+        setPaymentTime(`${data.date}T${data.time.slice(0, 5)}`);
+      }
+      if (data.duplicateOf) {
+        alert(
+          `🚨 เตือนภัย: สลิปซ้ำ!\n\nรหัสอ้างอิง ${data.duplicateOf.ref} เคยถูกใช้ไปแล้ว\n• ยอด: ฿${Number(data.duplicateOf.amount || 0).toLocaleString()}\n• ห้อง: ${data.duplicateOf.roomNo || '-'}\n\nกรุณาตรวจสอบกับแอปธนาคารก่อนรับชำระ!`
+        );
+      } else if (data.receiverStatus === 'mismatch' || data.qrBankMismatch) {
+        alert(`🚨 เตือนภัย: พบความผิดปกติบนสลิป!\n\n${data.warnings.join('\n')}`);
+      }
+    } catch (err: any) {
+      alert('ไม่สามารถอ่านข้อมูลสลิปนี้ได้: ' + (err?.message || 'API Error'));
     } finally {
       setIsScanningSlip(false);
     }
@@ -1355,6 +1366,15 @@ export default function BillingModal({ roomId, roomNo, bookingId, onClose, onSuc
       const { error } = await supabase.from('ledger_transactions').insert(inserts);
       
       if (!error) {
+        if (transfer > 0 && lastSlipResult?.ref_no) {
+          await recordUsedSlipRef({
+            ref: lastSlipResult.ref_no,
+            amount: transfer,
+            bank: selectedBank || 'SCB',
+            roomNo,
+            staffName: effectiveStaffName,
+          });
+        }
         await logActivity({
           category: 'billing',
           action: 'payment',
@@ -1371,6 +1391,8 @@ export default function BillingModal({ roomId, roomNo, bookingId, onClose, onSuc
         setPayCash('');
         setPayTransfer('');
         setPayCredit('');
+        setPaymentTime('');
+        setLastSlipResult(null);
         
         const currentBalance = netRemaining - (cash + transfer + credit);
         refreshShift();
@@ -2756,9 +2778,15 @@ export default function BillingModal({ roomId, roomNo, bookingId, onClose, onSuc
                       className="flex-1 border-0 bg-transparent p-2 text-right text-base font-black text-emerald-700 focus:ring-0 outline-none" 
                       placeholder="0.00"
                     />
-                    <span className="text-slate-400 font-bold pr-2">฿</span>
+                    <span className="text-slate-400 font-bold pr-1">฿</span>
+                    {Number(payTransfer) <= 0 && (
+                      <label className="flex items-center gap-1 bg-blue-50 hover:bg-blue-100 text-blue-700 px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer transition-colors border border-blue-200 shrink-0">
+                        {isScanningSlip ? '⏳...' : '📷 สแกนสลิป'}
+                        <input type="file" accept="image/*" className="hidden" onChange={handleScanSlip} disabled={isScanningSlip} />
+                      </label>
+                    )}
                   </div>
-                  {(Number(payTransfer) > 0 || isScanningSlip) && (
+                  {(Number(payTransfer) > 0 || isScanningSlip || lastSlipResult) && (
                     <div className="flex flex-col gap-2 pl-2 pr-2 pt-2 border-t border-slate-200 mt-1">
                       <div className="flex items-center gap-1.5 flex-wrap">
                         <span className="text-[11px] font-bold text-blue-800 mr-1">เข้าบัญชี:</span>
@@ -2787,6 +2815,7 @@ export default function BillingModal({ roomId, roomNo, bookingId, onClose, onSuc
                           <input type="file" accept="image/*" className="hidden" onChange={handleScanSlip} disabled={isScanningSlip} />
                         </label>
                       </div>
+                      <SlipScanResultBox result={lastSlipResult} onClear={() => setLastSlipResult(null)} />
                     </div>
                   )}
                 </div>

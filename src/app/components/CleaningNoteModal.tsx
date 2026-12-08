@@ -7,11 +7,12 @@ import { OVERTIME_REASONS, uploadHousekeepingPhoto } from "@/lib/housekeeping";
 interface Props {
   roomId: string;
   roomNo: string;
+  requirePhotoNotice?: boolean;
   onClose: () => void;
 }
 
 // เพิ่มรูป (ย่อขนาดอัตโนมัติ) / หมายเหตุ / ของลืม / เหตุผลเกินเวลา ให้รอบทำความสะอาดที่กำลังทำอยู่
-export default function CleaningNoteModal({ roomId, roomNo, onClose }: Props) {
+export default function CleaningNoteModal({ roomId, roomNo, requirePhotoNotice = false, onClose }: Props) {
   const [note, setNote] = useState("");
   const [lostFound, setLostFound] = useState("");
   const [overtimeReason, setOvertimeReason] = useState("");
@@ -94,6 +95,12 @@ export default function CleaningNoteModal({ roomId, roomNo, onClose }: Props) {
           <h3 className="text-lg font-black text-slate-800">🧹 ห้อง {roomNo} • รูป / หมายเหตุ</h3>
           <button type="button" onClick={onClose} className="text-slate-400 hover:text-slate-700 font-bold px-2 py-0.5 rounded-lg">✕</button>
         </div>
+
+        {requirePhotoNotice && (
+          <div className="p-2.5 rounded-xl bg-blue-50 border-2 border-blue-300 text-blue-900 text-xs font-bold leading-snug">
+            📷 ระบบเปิดโหมด <b>บังคับถ่ายรูปทุกห้อง</b> — กรุณาถ่าย/แนบรูปอย่างน้อย 1 รูป แล้วกดบันทึก จากนั้นแตะ 2 ครั้งที่การ์ดห้องอีกครั้งเพื่อปิดงานครับ
+          </div>
+        )}
 
         <label className="block bg-blue-50/70 border border-blue-200 rounded-xl p-3 cursor-pointer">
           <span className="text-xs font-black text-blue-900 block">📷 ถ่าย / เลือกรูป (ย่อขนาดอัตโนมัติ)</span>

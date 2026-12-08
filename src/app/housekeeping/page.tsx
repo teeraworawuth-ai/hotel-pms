@@ -4,14 +4,24 @@ import { useEffect, useState, useRef, useCallback } from "react";
 import { supabase } from "@/lib/supabase";
 import { PrimaryRoomType } from "@/lib/earlyCheckin";
 import {
+  DEFAULT_HOUSEKEEPING_CONFIG,
+  fetchHousekeepingConfig,
+  fetchStayoverMap,
+  getCleanLimitMins,
   getLoggedInStaffName,
+  hasActiveCleaningPhoto,
+  HousekeepingConfig,
   isHousePrimaryType,
   logHousekeepingAction,
   playHousekeepingAlert,
   resolveRoomPrimaryType,
   RoomInspection,
+  StayoverMap,
+  stayoverSettingKey,
   unlockHousekeepingAudio,
+  updateStayoverRoom,
 } from "@/lib/housekeeping";
+import { businessWindow } from "@/lib/stayWindow";
 import CleaningNoteModal from "@/app/components/CleaningNoteModal";
 import RoomInspectionModal from "@/app/components/RoomInspectionModal";
 
@@ -29,7 +39,10 @@ export default function HousekeepingPage() {
   const [roomMainTypesMap, setRoomMainTypesMap] = useState<Record<string, PrimaryRoomType>>({});
   const [pendingInspections, setPendingInspections] = useState<RoomInspection[]>([]);
   const [activeInspection, setActiveInspection] = useState<RoomInspection | null>(null);
-  const [noteRoom, setNoteRoom] = useState<{ id: string; room_no: string } | null>(null);
+  const [noteRoom, setNoteRoom] = useState<{ id: string; room_no: string; requirePhoto?: boolean } | null>(null);
+  const [hkConfig, setHkConfig] = useState<HousekeepingConfig>(DEFAULT_HOUSEKEEPING_CONFIG);
+  const [stayoverMap, setStayoverMap] = useState<StayoverMap>({});
+  const bizDateStr = businessWindow(0).dateStr;
   const [loading, setLoading] = useState(true);
   const [soundEnabled, setSoundEnabled] = useState(false);
   const [staffName, setStaffName] = useState<string | null>(null);
@@ -108,6 +121,8 @@ export default function HousekeepingPage() {
   useEffect(() => {
     fetchRooms();
     fetchPendingInspections(false);
+    fetchHousekeepingConfig().then(setHkConfig);
+    fetchStayoverMap(bizDateStr).then(setStayoverMap);
 
     const roomSub = supabase
       .channel("housekeeping-realtime-v2")
@@ -131,18 +146,28 @@ export default function HousekeepingPage() {
         }
         fetchPendingInspections(false);
       })
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "system_settings", filter: `key=eq.${stayoverSettingKey(bizDateStr)}` },
+        (payload: any) => {
+          if (payload?.new?.value && typeof payload.new.value === "object") {
+            setStayoverMap(payload.new.value as StayoverMap);
+          }
+        }
+      )
       .subscribe();
 
     // Poll สำรองทุก 20 วินาที เผื่อ Realtime หลุดบนมือถือ
     const poll = setInterval(() => {
       fetchPendingInspections(true);
+      fetchStayoverMap(bizDateStr).then(setStayoverMap);
     }, 20000);
 
     return () => {
       clearInterval(poll);
       supabase.removeChannel(roomSub);
     };
-  }, [fetchRooms, fetchPendingInspections]);
+  }, [fetchRooms, fetchPendingInspections, bizDateStr]);
 
   const toggleSound = async () => {
     const next = !soundEnabled;
@@ -196,7 +221,16 @@ export default function HousekeepingPage() {
     if (timeSinceLastTap < 400 && timeSinceLastTap > 0) {
       if (tapTimeoutRef.current[room.id]) clearTimeout(tapTimeoutRef.current[room.id]);
       if (room.status === "cleaning") {
-        updateStatus(room, "available", "done");
+        (async () => {
+          if (hkConfig.requirePhotoAllRooms) {
+            const ok = await hasActiveCleaningPhoto(room.id);
+            if (!ok) {
+              setNoteRoom({ id: room.id, room_no: room.room_no, requirePhoto: true });
+              return;
+            }
+          }
+          updateStatus(room, "available", "done");
+        })();
       }
       lastTapRef.current[room.id] = 0;
     } else {
@@ -268,6 +302,120 @@ export default function HousekeepingPage() {
         </header>
 
         {/* แถบด่วน: ห้องที่รอแม่บ้านตรวจก่อนเช็คเอาท์ */}
+        {(() => {
+          const activeStayovers = Object.entries(stayoverMap).filter(
+            ([, st]) => st.status === "requested" || st.status === "cleaning"
+          );
+          if (activeStayovers.length === 0) return null;
+          return (
+            <div className="bg-blue-50 border-2 border-blue-300 rounded-2xl p-3.5 shadow-sm space-y-2">
+              <div className="font-black text-sm text-blue-900 flex items-center justify-between">
+                <span>🛏️ ขอทำความสะอาดระหว่างพัก ({activeStayovers.length} ห้อง)</span>
+                <span className="text-[10px] bg-blue-200 text-blue-900 px-2 py-0.5 rounded-full font-bold">
+                  ยังมีแขกพักอยู่
+                </span>
+              </div>
+              <div className="space-y-1.5">
+                {activeStayovers.map(([roomId, st]) => (
+                  <div
+                    key={roomId}
+                    className={`bg-white rounded-xl px-3 py-2.5 border-2 flex items-center justify-between gap-2 ${
+                      st.status === "cleaning" ? "border-amber-400" : "border-dashed border-orange-400"
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <div className="font-black text-blue-950 text-sm">
+                        ห้อง {st.roomNo} {st.location ? `(${st.location})` : ""}
+                        <span
+                          className={`ml-1.5 text-[10px] px-1.5 py-0.5 rounded font-black ${
+                            st.status === "cleaning"
+                              ? "bg-amber-300 text-amber-950"
+                              : "bg-orange-500 text-white"
+                          }`}
+                        >
+                          {st.status === "cleaning" ? "🧹กำลังทำ" : "🧹ขอทำ"}
+                        </span>
+                      </div>
+                      {st.note && <div className="text-[11px] text-slate-600 truncate">📝 {st.note}</div>}
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      {st.status === "requested" ? (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const pType = resolveRoomPrimaryType(roomId, "", roomMainTypesMap);
+                            await logHousekeepingAction({
+                              roomId,
+                              roomNo: st.roomNo,
+                              location: st.location || null,
+                              roomPrimaryType: pType,
+                              limitMins: getCleanLimitMins(pType, hkConfig),
+                              cleanType: "stayover",
+                              bookingId: st.bookingId || null,
+                              action: "start",
+                              staffName,
+                            });
+                            const next = await updateStayoverRoom(bizDateStr, roomId, {
+                              ...st,
+                              status: "cleaning",
+                              startedBy: staffName || "แม่บ้าน",
+                              startedAt: new Date().toISOString(),
+                            });
+                            setStayoverMap(next);
+                          }}
+                          className="px-2.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-white font-black text-xs"
+                        >
+                          ▶ เริ่มทำ
+                        </button>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => setNoteRoom({ id: roomId, room_no: st.roomNo })}
+                            className="px-2 py-1.5 rounded-lg bg-slate-100 border border-slate-300 text-slate-800 font-bold text-xs"
+                          >
+                            📷
+                          </button>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              if (hkConfig.requirePhotoAllRooms) {
+                                const ok = await hasActiveCleaningPhoto(roomId);
+                                if (!ok) {
+                                  setNoteRoom({ id: roomId, room_no: st.roomNo, requirePhoto: true });
+                                  return;
+                                }
+                              }
+                              await logHousekeepingAction({
+                                roomId,
+                                roomNo: st.roomNo,
+                                location: st.location || null,
+                                cleanType: "stayover",
+                                action: "done",
+                                staffName,
+                              });
+                              const next = await updateStayoverRoom(bizDateStr, roomId, {
+                                ...st,
+                                status: "done",
+                                doneBy: staffName || "แม่บ้าน",
+                                doneAt: new Date().toISOString(),
+                              });
+                              setStayoverMap(next);
+                            }}
+                            className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs"
+                          >
+                            ✅ เสร็จ
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          );
+        })()}
+
         {pendingInspections.length > 0 && (
           <div className="bg-purple-700 text-white rounded-2xl p-3.5 shadow-lg space-y-2 border-2 border-purple-300">
             <div className="flex items-center justify-between">
@@ -381,6 +529,7 @@ export default function HousekeepingPage() {
         <CleaningNoteModal
           roomId={noteRoom.id}
           roomNo={noteRoom.room_no}
+          requirePhotoNotice={Boolean(noteRoom.requirePhoto)}
           onClose={() => setNoteRoom(null)}
         />
       )}

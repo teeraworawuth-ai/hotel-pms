@@ -82,9 +82,9 @@ export function getDefaultPermissionsForRole(role?: string | null): UserPermissi
   }
 
   if (r === "supervisor") {
-    // ผู้ดูแล / ผู้ตรวจสอบ: ดูออดิทส่วนตรวจสอบได้ แต่ไม่เห็น 2 หน้ารายงานเงินสด, จัดการพนักงานระดับต่ำกว่าตนได้
+    // ผู้ดูแล / ผู้ตรวจสอบ: ดูออดิทส่วนตรวจสอบ และดูรายงานการเงินได้เฉพาะ "ตารางเช็คอิน" (ซ่อนส่วนส่งเงินสด/สรุปด้านบน), จัดการพนักงานระดับต่ำกว่าตนได้
     return {
-      auditDaily: false,
+      auditDaily: true,
       auditConsolidation: false,
       auditOtherReports: true,
       pageDashboard: true,

@@ -412,11 +412,11 @@ export default function StaffSettings() {
                           {effPerms.auditOtherReports && (
                             <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 font-semibold">ออดิทตรวจสอบ</span>
                           )}
-                          {!effPerms.auditDaily && !effPerms.auditConsolidation && (
-                            <span className="px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200 font-semibold">ซ่อนรายงานเงินสด</span>
-                          )}
-                          {effPerms.auditDaily && (
-                            <span className="px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-200 font-semibold">ดูเงินสดรายวัน</span>
+                          <span className="px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-200 font-semibold">
+                            📋 รายงานการเงิน (เฉพาะตารางเช็คอิน)
+                          </span>
+                          {!effPerms.auditConsolidation && (
+                            <span className="px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200 font-semibold">ซ่อนสรุป/ส่งเงินสด</span>
                           )}
                           {effPerms.auditConsolidation && (
                             <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 font-semibold">ดูรวม 4 สาขา</span>

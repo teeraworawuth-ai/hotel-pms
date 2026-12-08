@@ -466,3 +466,107 @@ export async function cleanupOldHousekeepingData(
 
   return { deletedLogs, deletedInspections, deletedPhotos };
 }
+
+// ============================================================================
+// ตั้งค่าระบบแม่บ้าน (housekeeping_config) + ทำความสะอาดระหว่างพัก (Stayover)
+// เก็บใน system_settings เพื่อรีเซ็ตอัตโนมัติตามวันธุรกิจ 06:45 โดยไม่ต้องเพิ่มตาราง SQL
+// ============================================================================
+export const HK_CONFIG_KEY = 'housekeeping_config';
+
+export async function fetchHousekeepingConfig(): Promise<HousekeepingConfig> {
+  try {
+    const { data } = await supabase
+      .from('system_settings')
+      .select('value')
+      .eq('key', HK_CONFIG_KEY)
+      .maybeSingle();
+    if (data?.value && typeof data.value === 'object') {
+      return {
+        ...DEFAULT_HOUSEKEEPING_CONFIG,
+        ...(data.value as Partial<HousekeepingConfig>),
+      };
+    }
+  } catch {}
+  return { ...DEFAULT_HOUSEKEEPING_CONFIG };
+}
+
+export async function saveHousekeepingConfig(cfg: HousekeepingConfig): Promise<boolean> {
+  try {
+    const { error } = await supabase
+      .from('system_settings')
+      .upsert({ key: HK_CONFIG_KEY, value: cfg }, { onConflict: 'key' });
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
+export type StayoverRoomState = {
+  status: 'requested' | 'cleaning' | 'done';
+  roomNo: string;
+  location?: string | null;
+  bookingId?: string | null;
+  requestedBy?: string | null;
+  requestedAt: string;
+  startedBy?: string | null;
+  startedAt?: string | null;
+  doneBy?: string | null;
+  doneAt?: string | null;
+  note?: string | null;
+  count: number;
+};
+
+export type StayoverMap = Record<string, StayoverRoomState>;
+
+export function stayoverSettingKey(bizDateStr: string): string {
+  return `stayover_requests_${bizDateStr}`;
+}
+
+export async function fetchStayoverMap(bizDateStr: string): Promise<StayoverMap> {
+  try {
+    const { data } = await supabase
+      .from('system_settings')
+      .select('value')
+      .eq('key', stayoverSettingKey(bizDateStr))
+      .maybeSingle();
+    if (data?.value && typeof data.value === 'object') {
+      return data.value as StayoverMap;
+    }
+  } catch {}
+  return {};
+}
+
+export async function updateStayoverRoom(
+  bizDateStr: string,
+  roomId: string,
+  nextState: StayoverRoomState | null
+): Promise<StayoverMap> {
+  const current = await fetchStayoverMap(bizDateStr);
+  const updated: StayoverMap = { ...current };
+  if (nextState === null) {
+    delete updated[roomId];
+  } else {
+    updated[roomId] = nextState;
+  }
+  await supabase
+    .from('system_settings')
+    .upsert({ key: stayoverSettingKey(bizDateStr), value: updated }, { onConflict: 'key' });
+  return updated;
+}
+
+/** ตรวจว่ารอบทำความสะอาดที่กำลังทำอยู่ของห้องนี้มีรูปแนบอย่างน้อย 1 รูปแล้วหรือไม่ */
+export async function hasActiveCleaningPhoto(roomId: string): Promise<boolean> {
+  try {
+    const { data } = await supabase
+      .from('housekeeping_logs')
+      .select('id, photo_urls')
+      .eq('room_id', roomId)
+      .eq('status', 'cleaning')
+      .order('started_at', { ascending: false })
+      .limit(1);
+    const urls = data?.[0]?.photo_urls;
+    return Array.isArray(urls) && urls.length > 0;
+  } catch {
+    return true; // ไม่บล็อกหาก query ขัดข้อง
+  }
+}

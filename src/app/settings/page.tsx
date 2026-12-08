@@ -9,8 +9,11 @@ import TuyaApiSettings from "@/app/components/TuyaApiSettings";
 import RatePlanSettings from "@/app/components/RatePlanSettings";
 import EarlyCheckinSettings from "@/app/components/EarlyCheckinSettings";
 import LateCheckoutSettings from "@/app/components/LateCheckoutSettings";
+import HousekeepingSettings from "@/app/components/HousekeepingSettings";
 import { PrimaryRoomType, inferPrimaryRoomType } from "@/lib/earlyCheckin";
 import { logActivity } from "@/lib/activityLog";
+import Link from "next/link";
+import { PREVIEW_ROLE_META, PreviewViewRole, usePreviewViewRole } from "@/lib/viewAs";
 
 type Room = {
   id: string;
@@ -30,9 +33,11 @@ type Room = {
 };
 
 export default function SettingsPage() {
-  const [activeTab, setActiveTab] = useState<'rooms' | 'pos' | 'tuya' | 'rate-plans' | 'extras' | 'staff' | 'early-checkin'>('rate-plans');
+  const [activeTab, setActiveTab] = useState<'rooms' | 'pos' | 'tuya' | 'rate-plans' | 'extras' | 'staff' | 'early-checkin' | 'housekeeping'>('rate-plans');
   const [canManageSystem, setCanManageSystem] = useState(true);
   const [canManageUsers, setCanManageUsers] = useState(true);
+  const [actualUserRole, setActualUserRole] = useState<string>('admin');
+  const [previewRole, setPreviewRole, canPreview] = usePreviewViewRole(actualUserRole);
 
   useEffect(() => {
     try {
@@ -40,6 +45,7 @@ export default function SettingsPage() {
       if (saved) {
         const parsed = JSON.parse(saved);
         const role = String(parsed?.role || 'staff').toLowerCase();
+        setActualUserRole(role);
         if (role !== 'admin') {
           const perms = parsed?.permissions;
           const sys = perms ? Boolean(perms.pageSettingsSystem) : role === 'manager';
@@ -96,7 +102,7 @@ export default function SettingsPage() {
       const tabParam = params.get("tab");
       if (tabParam === "extra-services") {
         setActiveTab("early-checkin");
-      } else if (tabParam === "rooms" || tabParam === "pos" || tabParam === "tuya" || tabParam === "rate-plans" || tabParam === "extras" || tabParam === "staff" || tabParam === "early-checkin") {
+      } else if (tabParam === "rooms" || tabParam === "pos" || tabParam === "tuya" || tabParam === "rate-plans" || tabParam === "extras" || tabParam === "staff" || tabParam === "early-checkin" || tabParam === "housekeeping") {
         setActiveTab(tabParam as any);
       }
     }
@@ -423,7 +429,13 @@ export default function SettingsPage() {
                 onClick={() => setActiveTab('pos')} 
                 className={`whitespace-nowrap px-6 py-2.5 rounded-lg font-bold text-sm transition-all ${activeTab === 'pos' ? 'bg-white text-blue-600 shadow-sm' : 'text-slate-500 hover:text-slate-800'}`}
               >
-                🏦 บัญชีธนาคาร
+                🏦 บัญชีธนาคาร &amp; สลิป
+              </button>
+              <button 
+                onClick={() => setActiveTab('housekeeping')} 
+                className={`whitespace-nowrap px-6 py-2.5 rounded-lg font-bold text-sm transition-all ${activeTab === 'housekeeping' ? 'bg-white text-blue-600 shadow-sm' : 'text-slate-500 hover:text-slate-800'}`}
+              >
+                🧹 แม่บ้าน
               </button>
               <button 
                 onClick={() => setActiveTab('tuya')} 
@@ -444,8 +456,55 @@ export default function SettingsPage() {
         </div>
       </header>
 
+      {/* กล่องสลับมุมมองพนักงาน / แม่บ้าน (เฉพาะ ผู้ดูแล/ผู้ตรวจสอบ ขึ้นไป — คงสิทธิ์จริงเดิมครบถ้วน) */}
+      {canPreview && (
+        <div className="bg-gradient-to-r from-slate-50 to-indigo-50/70 border border-indigo-200 rounded-2xl p-3.5 sm:p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3 shadow-2xs">
+          <div>
+            <div className="text-sm font-black text-slate-800 flex items-center gap-1.5">
+              <span>👁️</span>
+              <span>สลับมุมมองตรวจสอบระบบ (สวมรอยดูหน้าจอพนักงาน / แม่บ้าน)</span>
+            </div>
+            <p className="text-xs text-slate-500 mt-0.5">
+              ใช้ตรวจปัญหาหรือทดสอบหน้างานเหมือนที่พนักงาน/แม่บ้านเห็นจริง โดย <b>ยังคงสิทธิ์ระดับ {actualUserRole.toUpperCase()}</b> และกดกลับมุมมองปกติได้ตลอดเวลา
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(["actual", "staff", "housekeeper"] as PreviewViewRole[]).map((m) => (
+              <button
+                key={m}
+                type="button"
+                onClick={() => setPreviewRole(m)}
+                className={`px-3 py-1.5 rounded-xl text-xs font-black border transition-all cursor-pointer ${
+                  previewRole === m
+                    ? "bg-indigo-600 text-white border-indigo-600 shadow-sm"
+                    : "bg-white text-slate-700 border-slate-200 hover:bg-indigo-50"
+                }`}
+              >
+                {PREVIEW_ROLE_META[m].icon} {PREVIEW_ROLE_META[m].label}
+              </button>
+            ))}
+            <Link
+              href="/checkin"
+              className="px-3 py-1.5 rounded-xl text-xs font-black bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs"
+            >
+              🚪 เปิดหน้า Check-in ▶
+            </Link>
+            {previewRole === "housekeeper" && (
+              <Link
+                href="/housekeeping"
+                className="px-3 py-1.5 rounded-xl text-xs font-black bg-teal-600 hover:bg-teal-700 text-white shadow-xs"
+              >
+                📱 จอแม่บ้าน (/housekeeping) ▶
+              </Link>
+            )}
+          </div>
+        </div>
+      )}
+
             {activeTab === 'pos' ? (
         <PosSettings />
+      ) : activeTab === 'housekeeping' ? (
+        <HousekeepingSettings />
       ) : activeTab === 'tuya' ? (
         <TuyaApiSettings />
       ) : activeTab === 'rate-plans' ? (

@@ -8,12 +8,22 @@ import CleaningNoteModal from "@/app/components/CleaningNoteModal";
 import RoomInspectionModal from "@/app/components/RoomInspectionModal";
 import { PrimaryRoomType } from "@/lib/earlyCheckin";
 import {
+  DEFAULT_HOUSEKEEPING_CONFIG,
+  fetchHousekeepingConfig,
+  fetchStayoverMap,
+  getCleanLimitMins,
+  hasActiveCleaningPhoto,
+  HousekeepingConfig,
   logHousekeepingAction,
   playHousekeepingAlert,
   resolveRoomPrimaryType,
   RoomInspection,
+  StayoverMap,
+  stayoverSettingKey,
   unlockHousekeepingAudio,
+  updateStayoverRoom,
 } from "@/lib/housekeeping";
+import { usePreviewViewRole } from "@/lib/viewAs";
 import { useSimulatedTime } from "@/contexts/SimulatedTimeContext";
 import { useShift } from "@/contexts/ShiftContext";
 import ShiftManager from "@/app/components/ShiftManager";
@@ -113,8 +123,10 @@ export default function CheckinPage() {
   const [locationsOrder, setLocationsOrder] = useState<string[]>([]);
   const [selectedLocationFilter, setSelectedLocationFilter] = useState<string | null>(null);
   const [selectedRoom, setSelectedRoom] = useState<RoomStatus | null>(null);
-  const [noteRoom, setNoteRoom] = useState<{ id: string; room_no: string } | null>(null);
+  const [noteRoom, setNoteRoom] = useState<{ id: string; room_no: string; requirePhoto?: boolean } | null>(null);
   const [roomMainTypesMap, setRoomMainTypesMap] = useState<Record<string, PrimaryRoomType>>({});
+  const [hkConfig, setHkConfig] = useState<HousekeepingConfig>(DEFAULT_HOUSEKEEPING_CONFIG);
+  const [stayoverMap, setStayoverMap] = useState<StayoverMap>({});
   const [pendingInspections, setPendingInspections] = useState<RoomInspection[]>([]);
   const [activeInspection, setActiveInspection] = useState<RoomInspection | null>(null);
   const [hkSoundEnabled, setHkSoundEnabled] = useState(false);
@@ -140,7 +152,11 @@ export default function CheckinPage() {
   const didAutoSelectPrimaryRef = useRef(false);
 
   // บันทึกประวัติแม่บ้าน (ส่งชื่อผู้ทำ + ประเภทห้อง + เกณฑ์เวลา 15/30 นาทีอัตโนมัติ)
-  const logHousekeeping = async (room: RoomStatus, action: 'start' | 'done' | 'cancel') => {
+  const logHousekeeping = async (
+    room: RoomStatus,
+    action: 'start' | 'done' | 'cancel',
+    cleanType: 'checkout' | 'stayover' | 'reclean' = 'checkout'
+  ) => {
     const actor = currentUser?.name || authUser?.name || activeShift?.staff_name || null;
     const primaryType = resolveRoomPrimaryType(room.id, room.room_type, roomMainTypesMap);
     await logHousekeepingAction({
@@ -149,12 +165,16 @@ export default function CheckinPage() {
       location: room.location || null,
       roomType: room.room_type,
       roomPrimaryType: primaryType,
+      limitMins: getCleanLimitMins(primaryType, hkConfig),
+      cleanType,
+      bookingId: room.booking_id || null,
       action,
       staffName: actor,
     });
   };
 
-  // โหลด room_main_types + ฟังคำขอตรวจห้องก่อนเช็คเอาท์ (Real-time + เสียง+สั่นแจ้งเตือนแม่บ้าน)
+  // โหลด room_main_types + hkConfig + stayoverMap + ฟังคำขอตรวจห้องก่อนเช็คเอาท์ (Real-time + เสียง+สั่นแจ้งเตือนแม่บ้าน)
+  const activeBizDateStr = realClockBusinessDate || new Date().toISOString().slice(0, 10);
   useEffect(() => {
     try {
       const saved = localStorage.getItem('hk_sound_enabled');
@@ -172,6 +192,9 @@ export default function CheckinPage() {
       .then(({ data }) => {
         if (data?.value) setRoomMainTypesMap(data.value as Record<string, PrimaryRoomType>);
       });
+
+    fetchHousekeepingConfig().then(setHkConfig);
+    fetchStayoverMap(activeBizDateStr).then(setStayoverMap);
 
     const loadPending = async (allowAlert: boolean) => {
       try {
@@ -207,14 +230,26 @@ export default function CheckinPage() {
           playHousekeepingAlert('urgent');
         }
       })
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'system_settings', filter: `key=eq.${stayoverSettingKey(activeBizDateStr)}` },
+        (payload: any) => {
+          if (payload?.new?.value && typeof payload.new.value === 'object') {
+            setStayoverMap(payload.new.value as StayoverMap);
+          }
+        }
+      )
       .subscribe();
 
-    const poll = setInterval(() => loadPending(true), 20000);
+    const poll = setInterval(() => {
+      loadPending(true);
+      fetchStayoverMap(activeBizDateStr).then(setStayoverMap);
+    }, 20000);
     return () => {
       clearInterval(poll);
       supabase.removeChannel(inspChannel);
     };
-  }, []);
+  }, [activeBizDateStr]);
 
   const toggleHkSound = async () => {
     const next = !hkSoundEnabled;
@@ -230,8 +265,69 @@ export default function CheckinPage() {
   };
 
   const handleRoomClick = async (room: RoomStatus) => {
+    // 1. แม่บ้านแตะห้อง "มีแขกพัก (สีฟ้า)" ที่มีคำขอทำความสะอาดระหว่างพัก (Stayover)
+    const stayState = dateOffset === 0 && room.status === 'occupied' ? stayoverMap[room.id] : undefined;
+    if (
+      stayState &&
+      (stayState.status === 'requested' || stayState.status === 'cleaning') &&
+      isHousekeeper
+    ) {
+      const now = Date.now();
+      const lastTap = lastTapRef.current[`stay_${room.id}`] || 0;
+      const diff = now - lastTap;
+      lastTapRef.current[`stay_${room.id}`] = now;
+      const actor = currentUser?.name || authUser?.name || activeShift?.staff_name || 'แม่บ้าน';
+
+      if (diff < 400 && diff > 0) {
+        if (tapTimeoutRef.current[`stay_${room.id}`]) clearTimeout(tapTimeoutRef.current[`stay_${room.id}`]);
+        if (stayState.status === 'cleaning') {
+          if (hkConfig.requirePhotoAllRooms) {
+            const hasPhoto = await hasActiveCleaningPhoto(room.id);
+            if (!hasPhoto) {
+              setNoteRoom({ id: room.id, room_no: room.room_no, requirePhoto: true });
+              lastTapRef.current[`stay_${room.id}`] = 0;
+              return;
+            }
+          }
+          await logHousekeeping(room, 'done', 'stayover');
+          const next = await updateStayoverRoom(activeBizDateStr, room.id, {
+            ...stayState,
+            status: 'done',
+            doneBy: actor,
+            doneAt: new Date().toISOString(),
+          });
+          setStayoverMap(next);
+        }
+        lastTapRef.current[`stay_${room.id}`] = 0;
+      } else {
+        if (tapTimeoutRef.current[`stay_${room.id}`]) clearTimeout(tapTimeoutRef.current[`stay_${room.id}`]);
+        tapTimeoutRef.current[`stay_${room.id}`] = setTimeout(async () => {
+          if (stayState.status === 'requested') {
+            await logHousekeeping(room, 'start', 'stayover');
+            const next = await updateStayoverRoom(activeBizDateStr, room.id, {
+              ...stayState,
+              status: 'cleaning',
+              startedBy: actor,
+              startedAt: new Date().toISOString(),
+            });
+            setStayoverMap(next);
+          } else if (stayState.status === 'cleaning') {
+            await logHousekeeping(room, 'cancel', 'stayover');
+            const next = await updateStayoverRoom(activeBizDateStr, room.id, {
+              ...stayState,
+              status: 'requested',
+              startedBy: null,
+              startedAt: null,
+            });
+            setStayoverMap(next);
+          }
+        }, 400);
+      }
+      return;
+    }
+
     if (room.status === 'dirty' || room.status === 'cleaning') {
-      if (isStaff && !authUser?.can_clean && !activeShift?.can_clean) {
+      if (!actualIsSupervisorOrAbove && isStaff && !authUser?.can_clean && !activeShift?.can_clean) {
         if (dateOffset === 0 && !room.incoming_today) {
           setSelectedRoom(room);
           return;
@@ -253,6 +349,15 @@ export default function CheckinPage() {
         }
         
         if (room.status === 'cleaning') {
+          // ตรวจสวิตช์บังคับถ่ายรูปทุกห้อง (ถ้าเปิดในหน้าตั้งค่า)
+          if (hkConfig.requirePhotoAllRooms) {
+            const hasPhoto = await hasActiveCleaningPhoto(room.id);
+            if (!hasPhoto) {
+              setNoteRoom({ id: room.id, room_no: room.room_no, requirePhoto: true });
+              lastTapRef.current[room.id] = 0;
+              return;
+            }
+          }
           logHousekeeping(room, 'done');
           const willBeReservedToday = Boolean(room.incoming_today && dateOffset === 0);
           setRooms(prev =>
@@ -325,11 +430,23 @@ export default function CheckinPage() {
   }, [currentUser]);
 
   const effectiveUser = currentUser || authUser;
-  const isExecutiveReadOnly = effectiveUser?.role === 'executive';
+  const actualRoleStr = String(effectiveUser?.role || '').toLowerCase();
+  const actualIsSupervisorOrAbove =
+    !effectiveUser || actualRoleStr === 'admin' || actualRoleStr === 'manager' || actualRoleStr === 'supervisor';
+  const [previewRole] = usePreviewViewRole(actualRoleStr);
+
+  const isExecutiveReadOnly = actualRoleStr === 'executive';
   const isManagerOrAdmin =
-    !isExecutiveReadOnly && (!effectiveUser || effectiveUser.role === 'admin' || effectiveUser.role === 'manager');
-  const isHousekeeper = !isExecutiveReadOnly && (effectiveUser?.role === 'housekeeper' || activeShift?.housekeeper_only === true);
-  const isStaff = !isManagerOrAdmin && !isHousekeeper && !isExecutiveReadOnly;
+    !isExecutiveReadOnly &&
+    previewRole === 'actual' &&
+    actualIsSupervisorOrAbove;
+  const isHousekeeper =
+    !isExecutiveReadOnly &&
+    (previewRole === 'housekeeper' ||
+      (previewRole === 'actual' && (actualRoleStr === 'housekeeper' || activeShift?.housekeeper_only === true)));
+  const isStaff =
+    !isExecutiveReadOnly &&
+    (previewRole === 'staff' || (!isManagerOrAdmin && !isHousekeeper));
 
   // สถานที่หลักของพนักงาน (1 แห่งเท่านั้น)
   const userPrimaryLocation =
@@ -338,13 +455,13 @@ export default function CheckinPage() {
     inferShiftLocation(effectiveUser?.name, null, effectiveUser?.locations) ||
     null;
 
-  // เมื่อพนักงาน (Staff) เข้าหน้านี้ครั้งแรก ให้เลือกตัวกรองเป็น "สถานที่หลัก" อัตโนมัติทันที เพื่อป้องกันการกดจอง/เช็คอินผิดสถานที่
+  // เมื่อพนักงาน (Staff จริง) เข้าหน้านี้ครั้งแรก ให้เลือกตัวกรองเป็น "สถานที่หลัก" อัตโนมัติทันที เพื่อป้องกันการกดจอง/เช็คอินผิดสถานที่
   useEffect(() => {
-    if (!didAutoSelectPrimaryRef.current && isStaff && userPrimaryLocation) {
+    if (!didAutoSelectPrimaryRef.current && previewRole === 'actual' && !actualIsSupervisorOrAbove && isStaff && userPrimaryLocation) {
       didAutoSelectPrimaryRef.current = true;
       setSelectedLocationFilter(userPrimaryLocation);
     }
-  }, [isStaff, userPrimaryLocation]);
+  }, [isStaff, userPrimaryLocation, previewRole, actualIsSupervisorOrAbove]);
 
   useEffect(() => {
     if (isHousekeeper && dateOffset !== 0) {
@@ -1802,13 +1919,21 @@ export default function CheckinPage() {
                       room.incoming_today &&
                       (room.status === 'dirty' || room.status === 'cleaning')
                     );
+                    const stayState = dateOffset === 0 && room.status === 'occupied' ? stayoverMap[room.id] : undefined;
+                    const stayBorderCls =
+                      stayState?.status === 'requested'
+                        ? 'border-dashed !border-orange-400'
+                        : stayState?.status === 'cleaning'
+                        ? '!border-amber-400 ring-2 ring-amber-300/80'
+                        : '';
+                    const hasPendingInsp = dateOffset === 0 && room.status === 'occupied' && pendingInspections.some(p => p.room_id === room.id);
                     const details = getStayDetails(room);
                     
                     return (
                       <button
                         key={room.id}
                         onClick={() => handleRoomClick(room)}
-                        className={`relative aspect-[16/14] w-full flex items-center justify-center rounded-xl border-2 transition-all active:scale-95 group overflow-hidden ${statusClass} ${isUrgentDirtyToday ? 'border-rose-400 ring-2 ring-rose-300/80' : ''}`}
+                        className={`relative aspect-[16/14] w-full flex items-center justify-center rounded-xl border-2 transition-all active:scale-95 group overflow-hidden ${statusClass} ${isUrgentDirtyToday ? '!border-rose-400 ring-2 ring-rose-300/80' : ''} ${stayBorderCls}`}
                       >
                         {isUrgentDirtyToday && (
                           <span
@@ -1818,7 +1943,7 @@ export default function CheckinPage() {
                             ด่วน!
                           </span>
                         )}
-                        {dateOffset === 0 && room.status === 'occupied' && pendingInspections.some(p => p.room_id === room.id) && (
+                        {hasPendingInsp && (
                           <span
                             role="button"
                             onClick={(e) => {
@@ -1830,6 +1955,42 @@ export default function CheckinPage() {
                             title="กำลังรอแม่บ้านตรวจห้องก่อนเช็คเอาท์ — แตะเพื่อส่งผลตรวจ"
                           >
                             🔍ตรวจ
+                          </span>
+                        )}
+                        {!hasPendingInsp && stayState && (
+                          <span
+                            className={`absolute top-[2px] left-[2px] z-30 text-[6.8px] sm:text-[8px] font-black px-1 py-[1px] rounded leading-none shadow-xs pointer-events-none ${
+                              stayState.status === 'requested'
+                                ? 'bg-orange-500 text-white'
+                                : stayState.status === 'cleaning'
+                                ? 'bg-amber-400 text-amber-950'
+                                : 'bg-emerald-500/90 text-white'
+                            }`}
+                            title={
+                              stayState.status === 'requested'
+                                ? `ลูกค้าขอทำความสะอาดระหว่างพัก${stayState.note ? ` (${stayState.note})` : ''}`
+                                : stayState.status === 'cleaning'
+                                ? `แม่บ้านกำลังทำความสะอาดระหว่างพัก (${stayState.startedBy || 'แม่บ้าน'})`
+                                : `ทำความสะอาดระหว่างพักวันนี้เสร็จแล้ว (${stayState.doneBy || 'แม่บ้าน'})`
+                            }
+                          >
+                            {stayState.status === 'requested' ? (
+                              '🧹ขอทำ'
+                            ) : stayState.status === 'cleaning' ? (
+                              <><span className="animate-broom-swing inline-block">🧹</span>กำลังทำ</>
+                            ) : (
+                              '✨ทำแล้ว'
+                            )}
+                          </span>
+                        )}
+                        {stayState?.status === 'cleaning' && (
+                          <span
+                            role="button"
+                            onClick={(e) => { e.stopPropagation(); setNoteRoom({ id: room.id, room_no: room.room_no }); }}
+                            className="absolute bottom-[15px] sm:bottom-[19px] left-[2px] text-[10px] sm:text-xs z-40 cursor-pointer bg-white/90 rounded px-[2px] leading-none shadow-2xs"
+                            title="ถ่ายรูป/หมายเหตุระหว่างพัก"
+                          >
+                            📷
                           </span>
                         )}
                         {/* Left Section (Details) */}
@@ -2176,15 +2337,24 @@ export default function CheckinPage() {
           room={selectedRoom}
           allRooms={rooms}
           dateOffset={dateOffset}
-          onClose={() => setSelectedRoom(null)}
+          onClose={() => {
+            setSelectedRoom(null);
+            fetchStayoverMap(activeBizDateStr).then(setStayoverMap);
+          }}
           onUpdate={() => {
             fetchData();
+            fetchStayoverMap(activeBizDateStr).then(setStayoverMap);
             setSelectedRoom(null);
           }}
         />
       )}
       {noteRoom && (
-        <CleaningNoteModal roomId={noteRoom.id} roomNo={noteRoom.room_no} onClose={() => setNoteRoom(null)} />
+        <CleaningNoteModal
+          roomId={noteRoom.id}
+          roomNo={noteRoom.room_no}
+          requirePhotoNotice={Boolean(noteRoom.requirePhoto)}
+          onClose={() => setNoteRoom(null)}
+        />
       )}
       {activeInspection && (
         <RoomInspectionModal

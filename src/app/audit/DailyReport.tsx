@@ -3474,6 +3474,19 @@ export default function DailyReport({
     }
   };
 
+  const effectiveUserRole = (() => {
+    if (currentUser?.role) return String(currentUser.role).toLowerCase();
+    if (typeof window !== "undefined") {
+      try {
+        const saved = localStorage.getItem("auth_user");
+        if (saved) return String(JSON.parse(saved)?.role || "").toLowerCase();
+      } catch {}
+    }
+    return "";
+  })();
+  const isSupervisorCheckinOnly = effectiveUserRole === "supervisor";
+  const isReadOnlyExecutive = effectiveUserRole === "executive";
+
   return (
     <div id="daily-report-root" className="space-y-4 print:space-y-0 print:m-0">
       <FinancialReportType2View
@@ -3493,7 +3506,7 @@ export default function DailyReport({
         onChangeDataMode={setDataMode}
         onOpenTransferModal={() => setShowTransferCardModal(true)}
         onRequestManagerSign={
-          currentUser?.role === "executive"
+          isReadOnlyExecutive || isSupervisorCheckinOnly
             ? undefined
             : (h) => {
                 setSignTarget(h);
@@ -3501,7 +3514,8 @@ export default function DailyReport({
                 setSignError("");
               }
         }
-        canEditReport={currentUser?.role !== "executive"}
+        canEditReport={!isReadOnlyExecutive && !isSupervisorCheckinOnly}
+        checkinTableOnly={isSupervisorCheckinOnly}
         auditEdits={auditEditsMap}
         onClickEditRow={openRowEditModal}
         onClickViewSignature={openSignatureViewModal}

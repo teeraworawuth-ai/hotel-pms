@@ -197,6 +197,8 @@ type Props = {
   onOpenTransferModal: () => void;
   onRequestManagerSign?: (handover: CashHandover) => void;
   canEditReport?: boolean;
+  /** สำหรับสิทธิ์ผู้ดูแล/ผู้ตรวจสอบ (Supervisor): ซ่อนตารางสรุปการเงิน/ส่งเงินสดด้านบน แสดงเฉพาะตารางเช็คอิน */
+  checkinTableOnly?: boolean;
   auditEdits?: Record<string, AuditEditEntry>;
   onClickEditRow?: (row: AuditLogRowItem) => void;
   onClickViewSignature?: (row: AuditLogRowItem) => void;
@@ -961,6 +963,7 @@ export default function FinancialReportType2View({
   onOpenTransferModal,
   onRequestManagerSign,
   canEditReport = false,
+  checkinTableOnly = false,
   auditEdits = {},
   onClickEditRow,
   onClickViewSignature,
@@ -1869,7 +1872,7 @@ export default function FinancialReportType2View({
       >
         <div className="flex items-center gap-1.5 flex-wrap">
           <span className="px-2 py-0.5 rounded bg-indigo-900 text-indigo-100 font-black text-[10.5px] tracking-wide flex items-center gap-1 shadow-xs border border-indigo-700">
-            📊 รายงานการเงิน
+            {checkinTableOnly ? "📋 ตารางเช็คอิน (ผู้ตรวจสอบ)" : "📊 รายงานการเงิน"}
           </span>
 
           <div className="flex items-center gap-1 bg-slate-950 p-0.5 rounded-lg border border-slate-800 flex-wrap">
@@ -1949,7 +1952,7 @@ export default function FinancialReportType2View({
         </div>
 
         <div className="flex items-center gap-1.5 text-[9.5px] flex-wrap">
-          {isProto && (
+          {!checkinTableOnly && isProto && (
             <button
               type="button"
               onClick={() => setIsShortOverDemo((v) => !v)}
@@ -1961,18 +1964,20 @@ export default function FinancialReportType2View({
             </button>
           )}
 
-          <button
-            type="button"
-            onClick={() => onChangeDataMode(isProto ? "live" : "prototype")}
-            className={`ml-0.5 px-2 py-0.5 rounded font-bold cursor-pointer border ${
-              isProto
-                ? "bg-slate-800 hover:bg-slate-700 text-cyan-300 border-cyan-500/40"
-                : "bg-cyan-700 hover:bg-cyan-600 text-white border-cyan-400"
-            }`}
-            title="สลับระหว่างข้อมูลต้นแบบ 3 กะ (ตามไฟล์ PDF) กับข้อมูลจริงตามวันที่เลือก"
-          >
-            {isProto ? "📡 สลับดูข้อมูลจริงตามวันที่เลือก" : "📋 ดูรายงานต้นแบบ 3 กะ (ตาม PDF)"}
-          </button>
+          {!checkinTableOnly && (
+            <button
+              type="button"
+              onClick={() => onChangeDataMode(isProto ? "live" : "prototype")}
+              className={`ml-0.5 px-2 py-0.5 rounded font-bold cursor-pointer border ${
+                isProto
+                  ? "bg-slate-800 hover:bg-slate-700 text-cyan-300 border-cyan-500/40"
+                  : "bg-cyan-700 hover:bg-cyan-600 text-white border-cyan-400"
+              }`}
+              title="สลับระหว่างข้อมูลต้นแบบ 3 กะ (ตามไฟล์ PDF) กับข้อมูลจริงตามวันที่เลือก"
+            >
+              {isProto ? "📡 สลับดูข้อมูลจริงตามวันที่เลือก" : "📋 ดูรายงานต้นแบบ 3 กะ (ตาม PDF)"}
+            </button>
+          )}
 
           <button
             type="button"
@@ -1984,24 +1989,26 @@ export default function FinancialReportType2View({
             }`}
             title={
               currentLocClosed
-                ? `พิมพ์รายงานการเงิน ${locationDisplayName} (A4)`
+                ? `พิมพ์${checkinTableOnly ? "ตารางเช็คอิน" : "รายงานการเงิน"} ${locationDisplayName} (A4)`
                 : "⚠️ ยังไม่ปิดวัน ไม่สามารถพิมพ์ได้"
             }
           >
-            🖨️ พิมพ์รายงานการเงิน A4
+            🖨️ {checkinTableOnly ? "พิมพ์ตารางเช็คอิน A4" : "พิมพ์รายงานการเงิน A4"}
           </button>
 
-          <button
-            type="button"
-            onClick={onOpenTransferModal}
-            className="ml-0.5 px-2 py-0.5 rounded bg-indigo-600 hover:bg-indigo-500 font-black text-white text-[9.5px] shadow flex items-center gap-1 cursor-pointer"
-            title="พิมพ์ใบตรวจสอบยอดโอนเงินและบัตรเครดิต A4 สำหรับฝ่ายบัญชี"
-          >
-            💳 พิมพ์ใบตรวจยอดโอน &amp; บัตรเครดิต (A4)
-            {transferCardCount > 0 && (
-              <span className="bg-white/20 px-1 rounded text-[8px]">{transferCardCount}</span>
-            )}
-          </button>
+          {!checkinTableOnly && (
+            <button
+              type="button"
+              onClick={onOpenTransferModal}
+              className="ml-0.5 px-2 py-0.5 rounded bg-indigo-600 hover:bg-indigo-500 font-black text-white text-[9.5px] shadow flex items-center gap-1 cursor-pointer"
+              title="พิมพ์ใบตรวจสอบยอดโอนเงินและบัตรเครดิต A4 สำหรับฝ่ายบัญชี"
+            >
+              💳 พิมพ์ใบตรวจยอดโอน &amp; บัตรเครดิต (A4)
+              {transferCardCount > 0 && (
+                <span className="bg-white/20 px-1 rounded text-[8px]">{transferCardCount}</span>
+              )}
+            </button>
+          )}
         </div>
       </div>
 
@@ -2122,6 +2129,13 @@ export default function FinancialReportType2View({
               </span>
             </div>
 
+            {checkinTableOnly ? (
+              <div className="flex items-center shrink-0">
+                <span className="px-2 py-0.5 bg-emerald-50 text-emerald-800 border border-emerald-200 rounded font-bold text-[8.2px] whitespace-nowrap">
+                  🛡️ มุมมองผู้ตรวจสอบ (เฉพาะตารางเช็คอิน)
+                </span>
+              </div>
+            ) : (
             <div className="flex items-center gap-1 font-bold shrink-0">
               <span
                 className="px-1.5 py-0.2 bg-rose-50 text-rose-950 border border-rose-300 rounded shadow-2xs whitespace-nowrap"
@@ -2171,9 +2185,12 @@ export default function FinancialReportType2View({
                 )}
               </span>
             </div>
+            )}
           </div>
 
           {/* ================= ตารางที่ 1: รายการสรุปการเงิน 1-13 + การลงนาม & การส่งมอบเงิน ================= */}
+          {!checkinTableOnly && (
+          <>
           <div id="summary-type-2">
             <table className="w-full border-collapse border border-slate-400 bg-white text-[8.8px] leading-[1.3]">
               <thead>
@@ -3423,6 +3440,8 @@ export default function FinancialReportType2View({
               </div>
             </div>
           </div>
+          </>
+          )}
         </div>
 
         {/* ================= ตารางที่ 2: ตารางบันทึกประจำวัน 15 คอลัมน์ ================= */}
