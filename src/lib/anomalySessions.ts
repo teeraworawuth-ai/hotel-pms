@@ -33,11 +33,16 @@ export interface AnomalyStayWindow {
 }
 
 export interface AnomalyReviewRecord {
+  id?: string;
   room_id: string;
   session_start_time: string;
   session_end_time?: string | null;
+  duration_mins?: number | null;
+  avg_watt?: number | null;
   status?: string | null;
   reason?: string | null;
+  evidence_urls?: string[] | null;
+  created_at?: string | null;
 }
 
 export interface DetectedAnomalySession {
@@ -57,6 +62,7 @@ export interface DetectedAnomalySession {
   anchoredFromBookingId?: string;
   reviewStatus?: 'normal' | 'fraud' | null;
   reviewReason?: string | null;
+  matchedReview?: AnomalyReviewRecord | null;
   logs: { ts: number; wattage: number }[];
 }
 
@@ -334,6 +340,7 @@ export function detectRoomAnomalySessions(params: {
       anchoredFromBookingId: s.anchoredFromBookingId,
       reviewStatus,
       reviewReason: matchedReview?.reason || null,
+      matchedReview: matchedReview || null,
       logs: s.logs,
     });
   }

@@ -16,6 +16,11 @@ import { Shift, useShift } from "@/contexts/ShiftContext";
 import { useSimulatedTime } from "@/contexts/SimulatedTimeContext";
 import { computeKeyDepositParts, fetchActiveKeyDeposits, HeldKeyDepositRoom } from "@/lib/keyDeposit";
 import { AnomalyReviewRecord, detectRoomAnomalySessions } from "@/lib/anomalySessions";
+import RoomAnomalyDetailModal, {
+  AnomalyRoomData,
+  getAuditViewerRole,
+  parseAnomalyRoomFromApi,
+} from "./RoomAnomalyDetailModal";
 import {
   addDaysStr,
   atLocalTime,
@@ -251,6 +256,35 @@ export default function DailyReport({
 
   // Direct In-Report Editing (Quick Audit Fix) state
   const [auditEditsMap, setAuditEditsMap] = useState<Record<string, AuditEditEntry>>({});
+  const [anomalyModalRoom, setAnomalyModalRoom] = useState<AnomalyRoomData | null>(null);
+  const [anomalyModalHighlightMs, setAnomalyModalHighlightMs] = useState<number | null>(null);
+  const [anomalyModalLoading, setAnomalyModalLoading] = useState(false);
+
+  const openAnomalyDetailModal = async (roomId: string, startTs?: number | null) => {
+    setAnomalyModalLoading(true);
+    setAnomalyModalHighlightMs(startTs ?? null);
+    try {
+      const res = await fetch(
+        `/api/audit/anomalies?dateOffset=${dateOffset}&includeReviewed=1&roomId=${encodeURIComponent(roomId)}`,
+        { cache: "no-store", headers: { "Cache-Control": "no-cache" } }
+      );
+      if (!res.ok) {
+        alert("โหลดข้อมูลกราฟความผิดปกติไม่สำเร็จ");
+        return;
+      }
+      const json = await res.json();
+      const hit = (json.anomalies || [])[0];
+      if (!hit) {
+        alert("ไม่พบข้อมูลรอบความผิดปกติของห้องนี้ในวันดังกล่าว");
+        return;
+      }
+      setAnomalyModalRoom(parseAnomalyRoomFromApi(hit));
+    } catch (e: any) {
+      alert("เกิดข้อผิดพลาดในการโหลดกราฟ: " + (e?.message || "unknown"));
+    } finally {
+      setAnomalyModalLoading(false);
+    }
+  };
   const [editingRow, setEditingRow] = useState<AuditLogRowItem | null>(null);
   const [editingShiftSummary, setEditingShiftSummary] = useState<ShiftSummaryEditTarget | null>(null);
   const [editingShiftExpenses, setEditingShiftExpenses] = useState<ShiftExpensesEditTarget | null>(null);
@@ -465,13 +499,23 @@ export default function DailyReport({
           .eq("target_date", reportDateStr),
         supabase
           .from("anomaly_reviews")
-          .select("room_id, session_start_time, session_end_time, status, reason")
+          .select("id, room_id, session_start_time, session_end_time, status, reason")
           .gte("session_start_time", bizStart0645.toISOString())
           .lt("session_start_time", bizEnd0645.toISOString()),
       ]);
 
-      const dayAnomalyReviews: AnomalyReviewRecord[] =
-        (anomalyReviewsRes?.data as any[]) || [];
+      const anomalyMetaRow = (allSettingsRows || []).find((row: any) => row.key === "anomaly_review_meta");
+      const anomalyMetaMap: Record<string, any> =
+        anomalyMetaRow?.value && typeof anomalyMetaRow.value === "object" ? anomalyMetaRow.value : {};
+      const dayAnomalyReviews: AnomalyReviewRecord[] = ((anomalyReviewsRes?.data as any[]) || []).map((rv: any) => {
+        const m = rv.id ? anomalyMetaMap[rv.id] : undefined;
+        if (!m) return rv;
+        return {
+          ...rv,
+          status: m.overrideStatus || rv.status,
+          reason: m.overrideReason !== undefined ? m.overrideReason : rv.reason,
+        };
+      });
 
       const todaySmartPricesMap: Record<string, number> = {};
       const activeRatePlanId = dailyPricingRes?.data?.rate_plan_id;
@@ -1908,6 +1952,8 @@ export default function DailyReport({
                   : `⚡ ${fmtHmShort(sess.startIso)} - ${fmtHmShort(sess.endIso)} (${durText})`,
                 anomalyReviewStatus: sess.reviewStatus || null,
                 anomalyReviewReason: sess.reviewReason || null,
+                anomalyRoomId: rm.id,
+                anomalyStartTs: sess.startTs,
                 // ใช้เวลาเริ่มเปิดไฟจริงของรอบนี้เป็นเวลาเสมือนสำหรับเรียงแทรกตามลำดับเวลา (ไม่บันทึกเวลาเช็คอิน)
                 sortTimestamp: sess.startTs,
               });
@@ -3518,11 +3564,47 @@ export default function DailyReport({
         checkinTableOnly={isSupervisorCheckinOnly}
         auditEdits={auditEditsMap}
         onClickEditRow={openRowEditModal}
+        onClickAnomalyCheck={(row) => {
+          if (row.anomalyRoomId) {
+            openAnomalyDetailModal(row.anomalyRoomId, row.anomalyStartTs ?? row.sortTimestamp ?? null);
+          }
+        }}
         onClickViewSignature={openSignatureViewModal}
         onClickEditShiftSummary={openShiftSummaryEditModal}
         onClickEditShiftExpenses={openShiftExpensesEditModal}
         onClickEditManagerBox={openManagerBoxEditModal}
       />
+
+      {/* โหลดกราฟความผิดปกติจากช่องตรวจ */}
+      {anomalyModalLoading && !anomalyModalRoom && (
+        <div className="fixed inset-0 z-[110] bg-black/40 flex items-center justify-center p-4 no-print">
+          <div className="bg-white rounded-2xl px-6 py-4 shadow-xl text-sm font-bold text-slate-700">
+            ⏳ กำลังโหลดกราฟไฟฟ้าและประวัติการตรวจสอบ...
+          </div>
+        </div>
+      )}
+
+      {/* Modal กราฟความผิดปกติ + รายละเอียดผลตรวจ (รูปแบบเดียวกับหน้าความผิดปกติ / ประวัติ) */}
+      {anomalyModalRoom && (() => {
+        const perm = getAuditViewerRole();
+        return (
+          <RoomAnomalyDetailModal
+            room={anomalyModalRoom}
+            dateOffset={dateOffset}
+            initialHighlightStartMs={anomalyModalHighlightMs}
+            canReview={perm.canReview}
+            canEditReviewed={perm.canEditReviewed}
+            onClose={() => {
+              setAnomalyModalRoom(null);
+              setAnomalyModalHighlightMs(null);
+            }}
+            onReviewed={async () => {
+              await openAnomalyDetailModal(anomalyModalRoom.roomId, anomalyModalHighlightMs);
+              setRefreshKey((k) => k + 1);
+            }}
+          />
+        );
+      })()}
 
       {/* ===================== Modal 1: แก้ไขรายการแถวห้องพักในตาราง 15 คอลัมน์โดยตรง ===================== */}
       {editingRow && editingRow.editMeta && (() => {

@@ -72,6 +72,8 @@ export type AuditLogRowItem = {
   powerWindowDisplay?: string | null;
   anomalyReviewStatus?: "normal" | "fraud" | null;
   anomalyReviewReason?: string | null;
+  anomalyRoomId?: string;
+  anomalyStartTs?: number;
   // Chronological sort key (epoch ms) - strictly for ordering rows (06:45:00 -> 06:44:59, oldest date first)
   sortTimestamp?: number;
   isDebtCollection?: boolean;
@@ -201,6 +203,7 @@ type Props = {
   checkinTableOnly?: boolean;
   auditEdits?: Record<string, AuditEditEntry>;
   onClickEditRow?: (row: AuditLogRowItem) => void;
+  onClickAnomalyCheck?: (row: AuditLogRowItem) => void;
   onClickViewSignature?: (row: AuditLogRowItem) => void;
   onClickEditShiftSummary?: (target: ShiftSummaryEditTarget) => void;
   onClickEditShiftExpenses?: (target: ShiftExpensesEditTarget) => void;
@@ -966,6 +969,7 @@ export default function FinancialReportType2View({
   checkinTableOnly = false,
   auditEdits = {},
   onClickEditRow,
+  onClickAnomalyCheck,
   onClickViewSignature,
   onClickEditShiftSummary,
   onClickEditShiftExpenses,
@@ -3712,12 +3716,34 @@ export default function FinancialReportType2View({
                               </td>
                               <td className="text-center text-rose-800"></td>
                               <td className="text-center text-rose-800"></td>
-                              <td className="text-center font-black text-rose-950">{r.powerWindowDisplay}</td>
-                              <td className="text-center border-r-2 border-slate-700" title={revTooltip}>
+                              <td
+                                className={`text-center font-black text-rose-950 ${!isProto && onClickAnomalyCheck && r.anomalyRoomId ? "cursor-pointer hover:underline" : ""}`}
+                                onClick={(e) => {
+                                  if (!isProto && onClickAnomalyCheck && r.anomalyRoomId) {
+                                    e.stopPropagation();
+                                    onClickAnomalyCheck(r);
+                                  }
+                                }}
+                                title={!isProto && r.anomalyRoomId ? (revTooltip ? `${revTooltip} — คลิกเพื่อดูกราฟและรายละเอียด` : "คลิกเพื่อดูกราฟไฟฟ้าและตรวจสอบรอบนี้") : revTooltip}
+                              >
+                                {r.powerWindowDisplay}
+                              </td>
+                              <td
+                                className={`text-center border-r-2 border-slate-700 ${!isProto && onClickAnomalyCheck && r.anomalyRoomId ? "cursor-pointer hover:bg-blue-100/80 transition-colors" : ""}`}
+                                title={!isProto && r.anomalyRoomId ? (revTooltip ? `${revTooltip} — คลิกเพื่อดูกราฟและรายละเอียด` : "ยังไม่ตรวจ — คลิกเพื่อดูกราฟและระบุสาเหตุ") : revTooltip}
+                                onClick={(e) => {
+                                  if (!isProto && onClickAnomalyCheck && r.anomalyRoomId) {
+                                    e.stopPropagation();
+                                    onClickAnomalyCheck(r);
+                                  }
+                                }}
+                              >
                                 {isRevFraud ? (
-                                  <span className="text-rose-700 font-black text-[9px]">🚨</span>
+                                  <span className="inline-block text-rose-700 font-black text-[9px] hover:scale-125 transition-transform">🚨</span>
                                 ) : isRevNormal ? (
-                                  <span className="text-emerald-700 font-black text-[10px]">✅</span>
+                                  <span className="inline-block text-emerald-700 font-black text-[10px] hover:scale-125 transition-transform">✅</span>
+                                ) : !isProto && onClickAnomalyCheck && r.anomalyRoomId ? (
+                                  <span className="no-print inline-block text-blue-600/75 hover:text-blue-800 font-black text-[9px] hover:scale-125 transition-transform">🔍</span>
                                 ) : null}
                               </td>
                             </tr>
@@ -3780,12 +3806,34 @@ export default function FinancialReportType2View({
                               </td>
                               <td className="text-center text-rose-800"></td>
                               <td className="text-center text-rose-800"></td>
-                              <td className="text-center font-black text-rose-950">{r.powerWindowDisplay}</td>
-                              <td className="text-center border-r-2 border-slate-700" title={revTooltip}>
+                              <td
+                                className={`text-center font-black text-rose-950 ${!isProto && onClickAnomalyCheck && r.anomalyRoomId ? "cursor-pointer hover:underline" : ""}`}
+                                onClick={(e) => {
+                                  if (!isProto && onClickAnomalyCheck && r.anomalyRoomId) {
+                                    e.stopPropagation();
+                                    onClickAnomalyCheck(r);
+                                  }
+                                }}
+                                title={!isProto && r.anomalyRoomId ? (revTooltip ? `${revTooltip} — คลิกเพื่อดูกราฟและรายละเอียด` : "คลิกเพื่อดูกราฟไฟฟ้าและตรวจสอบรอบนี้") : revTooltip}
+                              >
+                                {r.powerWindowDisplay}
+                              </td>
+                              <td
+                                className={`text-center border-r-2 border-slate-700 ${!isProto && onClickAnomalyCheck && r.anomalyRoomId ? "cursor-pointer hover:bg-blue-100/80 transition-colors" : ""}`}
+                                title={!isProto && r.anomalyRoomId ? (revTooltip ? `${revTooltip} — คลิกเพื่อดูกราฟและรายละเอียด` : "ยังไม่ตรวจ — คลิกเพื่อดูกราฟและระบุสาเหตุ") : revTooltip}
+                                onClick={(e) => {
+                                  if (!isProto && onClickAnomalyCheck && r.anomalyRoomId) {
+                                    e.stopPropagation();
+                                    onClickAnomalyCheck(r);
+                                  }
+                                }}
+                              >
                                 {isRevFraud ? (
-                                  <span className="text-rose-700 font-black text-[9px]">🚨</span>
+                                  <span className="inline-block text-rose-700 font-black text-[9px] hover:scale-125 transition-transform">🚨</span>
                                 ) : isRevNormal ? (
-                                  <span className="text-emerald-700 font-black text-[10px]">✅</span>
+                                  <span className="inline-block text-emerald-700 font-black text-[10px] hover:scale-125 transition-transform">✅</span>
+                                ) : !isProto && onClickAnomalyCheck && r.anomalyRoomId ? (
+                                  <span className="no-print inline-block text-blue-600/75 hover:text-blue-800 font-black text-[9px] hover:scale-125 transition-transform">🔍</span>
                                 ) : null}
                               </td>
                             </tr>

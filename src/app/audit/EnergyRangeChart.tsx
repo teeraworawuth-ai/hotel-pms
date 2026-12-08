@@ -18,7 +18,8 @@ export interface ChartArea {
   start: number;
   end: number;
   label: string;
-  color?: "red" | "emerald" | "blue";
+  color?: "red" | "emerald" | "blue" | "teal" | "amber";
+  highlighted?: boolean;
 }
 
 interface Props {
@@ -542,26 +543,48 @@ export default function EnergyRangeChart({
                   />
                 )}
 
-              {/* พื้นที่ไฮไลต์สำหรับ Anomaly (สีแดง) หรือ ช่วงเข้าพัก (สีเขียว/น้ำเงิน) */}
+              {/* พื้นที่ไฮไลต์สำหรับ Anomaly (แดง=ทุจริต, ส้ม=รอตรวจ, เขียวอมฟ้า=ตรวจแล้วปกติ) หรือ ช่วงเข้าพัก (เขียว) */}
               {visibleAreas.map((a, i) => {
                 const isEmerald = a.color === "emerald";
                 const isBlue = a.color === "blue";
-                const fill = isEmerald ? "#10b981" : isBlue ? "#3b82f6" : "#ef4444";
-                const textFill = isEmerald ? "#047857" : isBlue ? "#1d4ed8" : "#b91c1c";
+                const isTeal = a.color === "teal";
+                const isAmber = a.color === "amber";
+                const fill = isEmerald
+                  ? "#10b981"
+                  : isTeal
+                  ? "#14b8a6"
+                  : isBlue
+                  ? "#3b82f6"
+                  : isAmber
+                  ? "#f59e0b"
+                  : "#ef4444";
+                const textFill = a.highlighted
+                  ? "#1d4ed8"
+                  : isEmerald
+                  ? "#047857"
+                  : isTeal
+                  ? "#0f766e"
+                  : isBlue
+                  ? "#1d4ed8"
+                  : isAmber
+                  ? "#b45309"
+                  : "#b91c1c";
+                const baseOpacity = isEmerald || isBlue ? 0.1 : isTeal ? 0.14 : 0.17;
                 return (
                   <ReferenceArea
                     key={i}
                     x1={Math.max(a.start, viewRange.start)}
                     x2={Math.min(a.end, viewRange.end)}
                     fill={fill}
-                    fillOpacity={isEmerald || isBlue ? 0.1 : 0.16}
-                    stroke={fill}
-                    strokeOpacity={0.45}
+                    fillOpacity={a.highlighted ? 0.28 : baseOpacity}
+                    stroke={a.highlighted ? "#2563eb" : fill}
+                    strokeWidth={a.highlighted ? 2.5 : 1}
+                    strokeOpacity={a.highlighted ? 0.95 : 0.45}
                     label={{
                       value: a.label,
                       position: "insideTop",
-                      fontSize: 11,
-                      fontWeight: 700,
+                      fontSize: a.highlighted ? 11.5 : 10.5,
+                      fontWeight: a.highlighted ? 900 : 700,
                       fill: textFill,
                     }}
                   />
