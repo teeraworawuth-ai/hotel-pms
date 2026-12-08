@@ -69,7 +69,7 @@ export default function Navbar() {
               {PREVIEW_ROLE_META[previewRole].icon} {PREVIEW_ROLE_META[previewRole].label}
             </span>
             <span className="hidden sm:inline text-white/85 text-[11px]">
-              (สิทธิ์จริง: <b>{userName || userRole?.toUpperCase()}</b> • ใช้งานได้ครบทุกสิทธิ์เดิม)
+              (สิทธิ์จริง: <b>{userName || userRole?.toUpperCase()}</b> • ดูได้ทุกสถานที่ &amp; ใช้งานครบทุกสิทธิ์เดิม)
             </span>
           </div>
           <div className="flex flex-wrap items-center gap-1">
@@ -135,16 +135,18 @@ export default function Navbar() {
       </div>
     ) : null;
 
-  // ซ่อน Navbar ในหน้า /checkin เฉพาะ staff / housekeeper จริงๆ หรือตอนสวมมุมมองพนักงาน/แม่บ้าน (โดยยังแสดง PreviewBanner ด้านบนเสมอ!)
+  // ซ่อน Navbar ในหน้า /checkin เฉพาะ staff / housekeeper จริงๆ หรือตอนสวมมุมมองพนักงาน/แม่บ้าน
+  // และซ่อนในหน้า /housekeeping ตอนสวมมุมมอง (เพื่อไม่ให้แถบ Admin ซ้อนด้านล่าง — โดยยังแสดง PreviewBanner ด้านบนเสมอ!)
   if (
     mounted &&
-    pathname === "/checkin" &&
     userRole &&
-    ((userRole !== "admin" &&
-      userRole !== "manager" &&
-      userRole !== "supervisor" &&
-      userRole !== "executive") ||
-      (canPreview && previewRole !== "actual"))
+    ((pathname === "/checkin" &&
+      ((userRole !== "admin" &&
+        userRole !== "manager" &&
+        userRole !== "supervisor" &&
+        userRole !== "executive") ||
+        (canPreview && previewRole !== "actual"))) ||
+      (pathname === "/housekeeping" && canPreview && previewRole !== "actual"))
   ) {
     return PreviewBanner;
   }

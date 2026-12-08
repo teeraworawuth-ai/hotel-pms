@@ -46,6 +46,10 @@ export default function HousekeepingPage() {
   const [loading, setLoading] = useState(true);
   const [soundEnabled, setSoundEnabled] = useState(false);
   const [staffName, setStaffName] = useState<string | null>(null);
+  const [allLocations, setAllLocations] = useState<string[]>([]);
+  const [assignedLocations, setAssignedLocations] = useState<string[] | null>(null);
+  const [canSeeAllLocations, setCanSeeAllLocations] = useState(true);
+  const [selectedLocation, setSelectedLocation] = useState<string | null>(null);
 
   // สำหรับจับเวลา Double Tap
   const lastTapRef = useRef<{ [key: string]: number }>({});
@@ -56,6 +60,18 @@ export default function HousekeepingPage() {
   useEffect(() => {
     setStaffName(getLoggedInStaffName());
     try {
+      const savedUser = localStorage.getItem("auth_user");
+      if (savedUser) {
+        const parsed = JSON.parse(savedUser);
+        const r = String(parsed?.role || "").toLowerCase();
+        const isAll = !r || r === "admin" || r === "manager" || r === "supervisor" || r === "executive";
+        setCanSeeAllLocations(isAll);
+        if (!isAll && Array.isArray(parsed?.locations) && parsed.locations.length > 0) {
+          setAssignedLocations(parsed.locations.filter(Boolean));
+        } else {
+          setAssignedLocations(null);
+        }
+      }
       const saved = localStorage.getItem("hk_sound_enabled");
       if (saved === "1") {
         setSoundEnabled(true);
@@ -70,12 +86,14 @@ export default function HousekeepingPage() {
     const todayEnd = new Date(todayStart);
     todayEnd.setDate(todayEnd.getDate() + 1);
 
-    const [roomRes, mainTypesRes, bookingRes] = await Promise.all([
+    const [roomRes, allLocRes, locOrderRes, mainTypesRes, bookingRes] = await Promise.all([
       supabase
         .from("rooms")
         .select("id, room_no, room_type, location, status")
         .in("status", ["dirty", "cleaning"])
         .order("room_no", { ascending: true }),
+      supabase.from("rooms").select("location"),
+      supabase.from("system_settings").select("value").eq("key", "locations_order").maybeSingle(),
       supabase.from("system_settings").select("value").eq("key", "room_main_types").maybeSingle(),
       supabase
         .from("bookings")
@@ -84,6 +102,17 @@ export default function HousekeepingPage() {
         .gte("check_in_time", todayStart.toISOString())
         .lt("check_in_time", todayEnd.toISOString()),
     ]);
+
+    const order: string[] = Array.isArray(locOrderRes.data?.value) ? (locOrderRes.data.value as string[]) : [];
+    const distinctLocs = Array.from(
+      new Set((allLocRes.data || []).map((r: any) => r.location).filter(Boolean))
+    ) as string[];
+    distinctLocs.sort((a, b) => {
+      const ia = order.indexOf(a);
+      const ib = order.indexOf(b);
+      return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
+    });
+    setAllLocations(distinctLocs);
 
     if (mainTypesRes.data?.value) {
       setRoomMainTypesMap(mainTypesRes.data.value as Record<string, PrimaryRoomType>);
@@ -262,9 +291,34 @@ export default function HousekeepingPage() {
     );
   }
 
-  // จัดกลุ่มตามสถานที่ (เรียงห้องด่วนขึ้นก่อน)
+  // รายชื่อสถานที่ที่เข้าถึงได้ (ผู้ตรวจสอบขึ้นไปเห็นครบทุกสถานที่เสมอ โดยไม่ต้องกำหนดสถานที่ดูแล)
+  const visibleLocations = canSeeAllLocations || !assignedLocations
+    ? allLocations
+    : allLocations.filter(loc => assignedLocations.includes(loc));
+
+  const matchesLocationScope = (loc?: string | null) => {
+    const label = loc || "ไม่มีสถานที่";
+    if (!canSeeAllLocations && assignedLocations && !assignedLocations.includes(label)) {
+      return false;
+    }
+    if (selectedLocation && label !== selectedLocation) {
+      return false;
+    }
+    return true;
+  };
+
+  const scopedAllRooms = rooms.filter(r => {
+    if (!canSeeAllLocations && assignedLocations) {
+      return assignedLocations.includes(r.location || "ไม่มีสถานที่");
+    }
+    return true;
+  });
+  const filteredRooms = scopedAllRooms.filter(r => matchesLocationScope(r.location));
+  const filteredPendingInspections = pendingInspections.filter(i => matchesLocationScope(i.location));
+
+  // จัดกลุ่มตามสถานที่ เรียงตาม locations_order (และเรียงห้องด่วนขึ้นก่อน)
   const groupedRooms: { [key: string]: Room[] } = {};
-  rooms.forEach(room => {
+  filteredRooms.forEach(room => {
     const loc = room.location || "ไม่มีสถานที่";
     if (!groupedRooms[loc]) groupedRooms[loc] = [];
     groupedRooms[loc].push(room);
@@ -272,10 +326,15 @@ export default function HousekeepingPage() {
   Object.keys(groupedRooms).forEach(loc => {
     groupedRooms[loc].sort((a, b) => Number(Boolean(b.incoming_today)) - Number(Boolean(a.incoming_today)));
   });
+  const orderedGroupLocations = Object.keys(groupedRooms).sort((a, b) => {
+    const ia = visibleLocations.indexOf(a);
+    const ib = visibleLocations.indexOf(b);
+    return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
+  });
 
   return (
     <div className="min-h-screen bg-slate-100 p-4 font-sans touch-manipulation pb-24">
-      <div className="max-w-md mx-auto space-y-4">
+      <div className="max-w-lg mx-auto space-y-4">
         <header className="text-center space-y-2">
           <h1 className="text-2xl font-black text-slate-800">จัดการทำความสะอาด 🧹</h1>
           <div className="flex items-center justify-center gap-2 flex-wrap">
@@ -284,10 +343,15 @@ export default function HousekeepingPage() {
                 👤 {staffName}
               </span>
             )}
+            {canSeeAllLocations && visibleLocations.length > 0 && (
+              <span className="text-xs font-black bg-teal-50 border border-teal-200 px-2.5 py-1 rounded-full text-teal-800">
+                📍 ทุกสถานที่ ({visibleLocations.length})
+              </span>
+            )}
             <button
               type="button"
               onClick={toggleSound}
-              className={`text-xs font-black px-3 py-1 rounded-full border transition-all active:scale-95 ${
+              className={`text-xs font-black px-3 py-1 rounded-full border transition-all active:scale-95 cursor-pointer ${
                 soundEnabled
                   ? "bg-emerald-600 text-white border-emerald-600 shadow-xs"
                   : "bg-amber-50 text-amber-800 border-amber-300"
@@ -299,12 +363,51 @@ export default function HousekeepingPage() {
           <p className="text-xs text-slate-500">
             แตะ 1 ครั้ง: เริ่มทำ / ยกเลิก • แตะ 2 ครั้งติดกัน (สีเหลือง): เสร็จพร้อมขาย
           </p>
+
+          {/* ตัวกรองสถานที่: รวมทุกสาขา / แยกทีละสาขา */}
+          {visibleLocations.length > 1 && (
+            <div className="flex flex-wrap items-center justify-center gap-1.5 pt-1">
+              <button
+                type="button"
+                onClick={() => setSelectedLocation(null)}
+                className={`px-3 py-1 rounded-full text-xs font-black border transition-colors cursor-pointer ${
+                  selectedLocation === null
+                    ? "bg-teal-700 text-white border-teal-700 shadow-xs"
+                    : "bg-white text-slate-600 border-slate-200 hover:bg-slate-50"
+                }`}
+              >
+                รวมทุกสาขา ({scopedAllRooms.length})
+              </button>
+              {visibleLocations.map(loc => {
+                const count = scopedAllRooms.filter(r => (r.location || "ไม่มีสถานที่") === loc).length;
+                const isSelected = selectedLocation === loc;
+                return (
+                  <button
+                    key={loc}
+                    type="button"
+                    onClick={() => setSelectedLocation(loc)}
+                    className={`px-3 py-1 rounded-full text-xs font-bold border transition-colors cursor-pointer ${
+                      isSelected
+                        ? "bg-blue-600 text-white border-blue-600 shadow-xs"
+                        : count > 0
+                        ? "bg-orange-50 text-orange-800 border-orange-300 hover:bg-orange-100"
+                        : "bg-white text-slate-500 border-slate-200 hover:bg-slate-50"
+                    }`}
+                  >
+                    📍{loc} ({count})
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </header>
 
         {/* แถบด่วน: ห้องที่รอแม่บ้านตรวจก่อนเช็คเอาท์ */}
         {(() => {
           const activeStayovers = Object.entries(stayoverMap).filter(
-            ([, st]) => st.status === "requested" || st.status === "cleaning"
+            ([, st]) =>
+              (st.status === "requested" || st.status === "cleaning") &&
+              matchesLocationScope(st.location)
           );
           if (activeStayovers.length === 0) return null;
           return (
@@ -416,17 +519,17 @@ export default function HousekeepingPage() {
           );
         })()}
 
-        {pendingInspections.length > 0 && (
+        {filteredPendingInspections.length > 0 && (
           <div className="bg-purple-700 text-white rounded-2xl p-3.5 shadow-lg space-y-2 border-2 border-purple-300">
             <div className="flex items-center justify-between">
               <span className="font-black text-sm flex items-center gap-1.5">
                 <span className="animate-bounce inline-block">🔔</span>
-                รอตรวจห้องก่อนเช็คเอาท์ ({pendingInspections.length} ห้อง)
+                รอตรวจห้องก่อนเช็คเอาท์ ({filteredPendingInspections.length} ห้อง)
               </span>
               <span className="text-[10px] bg-white/20 px-2 py-0.5 rounded-full font-bold">ด่วน</span>
             </div>
             <div className="space-y-1.5">
-              {pendingInspections.map(insp => (
+              {filteredPendingInspections.map(insp => (
                 <button
                   key={insp.id}
                   type="button"
@@ -458,15 +561,23 @@ export default function HousekeepingPage() {
           </div>
         )}
 
-        {rooms.length === 0 ? (
+        {filteredRooms.length === 0 ? (
           <div className="bg-white rounded-2xl p-8 text-center shadow-sm border border-slate-200">
             <div className="text-5xl mb-4">✨</div>
-            <h3 className="text-xl font-bold text-slate-700">ไม่มีห้องต้องทำความสะอาด</h3>
-            <p className="text-slate-500 mt-2">ทุกห้องสะอาดเรียบร้อยแล้ว!</p>
+            <h3 className="text-xl font-bold text-slate-700">
+              {selectedLocation
+                ? `สาขา ${selectedLocation} ไม่มีห้องต้องทำความสะอาด`
+                : "ไม่มีห้องต้องทำความสะอาด"}
+            </h3>
+            <p className="text-slate-500 mt-2">
+              {selectedLocation && scopedAllRooms.length > 0
+                ? `ทุกห้องใน ${selectedLocation} สะอาดแล้ว (ยังมีอีก ${scopedAllRooms.length} ห้องในสาขาอื่น)`
+                : "ทุกห้องสะอาดเรียบร้อยแล้ว!"}
+            </p>
           </div>
         ) : (
           <div className="space-y-5">
-            {Object.keys(groupedRooms).map(location => (
+            {orderedGroupLocations.map(location => (
               <div key={location} className="bg-white rounded-2xl p-4 shadow-sm border border-slate-200">
                 <h2 className="text-lg font-bold text-slate-800 mb-3 border-b pb-2">{location}</h2>
                 <div className="grid grid-cols-2 gap-3">

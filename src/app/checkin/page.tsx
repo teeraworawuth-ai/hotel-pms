@@ -23,7 +23,7 @@ import {
   unlockHousekeepingAudio,
   updateStayoverRoom,
 } from "@/lib/housekeeping";
-import { usePreviewViewRole } from "@/lib/viewAs";
+import { setStoredPreviewViewRole, usePreviewViewRole } from "@/lib/viewAs";
 import { useSimulatedTime } from "@/contexts/SimulatedTimeContext";
 import { useShift } from "@/contexts/ShiftContext";
 import ShiftManager from "@/app/components/ShiftManager";
@@ -436,6 +436,8 @@ export default function CheckinPage() {
   const [previewRole] = usePreviewViewRole(actualRoleStr);
 
   const isExecutiveReadOnly = actualRoleStr === 'executive';
+  // ผู้ตรวจสอบ (Supervisor) ขึ้นไป และผู้บริหาร เห็นได้ทุกสถานที่เสมอ ไม่ว่าจะสวมมุมมองใด (ไม่ต้องกำหนดสถานที่ดูแล)
+  const canSeeAllLocations = actualIsSupervisorOrAbove || isExecutiveReadOnly;
   const isManagerOrAdmin =
     !isExecutiveReadOnly &&
     previewRole === 'actual' &&
@@ -448,12 +450,13 @@ export default function CheckinPage() {
     !isExecutiveReadOnly &&
     (previewRole === 'staff' || (!isManagerOrAdmin && !isHousekeeper));
 
-  // สถานที่หลักของพนักงาน (1 แห่งเท่านั้น)
-  const userPrimaryLocation =
-    effectiveUser?.primary_location ||
-    effectiveUser?.locations?.[0] ||
-    inferShiftLocation(effectiveUser?.name, null, effectiveUser?.locations) ||
-    null;
+  // สถานที่หลักของพนักงาน (1 แห่งเท่านั้น — ผู้ตรวจสอบขึ้นไปไม่มีการล็อกสถานที่หลัก/รอง)
+  const userPrimaryLocation = actualIsSupervisorOrAbove
+    ? null
+    : effectiveUser?.primary_location ||
+      effectiveUser?.locations?.[0] ||
+      inferShiftLocation(effectiveUser?.name, null, effectiveUser?.locations) ||
+      null;
 
   // เมื่อพนักงาน (Staff จริง) เข้าหน้านี้ครั้งแรก ให้เลือกตัวกรองเป็น "สถานที่หลัก" อัตโนมัติทันที เพื่อป้องกันการกดจอง/เช็คอินผิดสถานที่
   useEffect(() => {
@@ -470,6 +473,7 @@ export default function CheckinPage() {
   }, [isHousekeeper, dateOffset]);
 
   const handleLogout = () => {
+    setStoredPreviewViewRole('actual');
     localStorage.removeItem('auth_user');
     window.location.href = '/';
   };
@@ -1228,9 +1232,10 @@ export default function CheckinPage() {
   });
 
   // กรองสถานที่ที่ผู้ใช้นี้ได้รับสิทธิ์ตามที่ตั้งไว้ใน Settings (effectiveUser.locations)
-  // โดยนำสถานที่หลัก (userPrimaryLocation) มาไว้เป็นปุ่มแรกเสมอ
+  // ระดับผู้ตรวจสอบ (Supervisor) ขึ้นไป และผู้บริหาร เห็นทุกสถานที่เสมอแม้กำลังสวมมุมมองพนักงาน/แม่บ้าน
+  // โดยนำสถานที่หลัก (userPrimaryLocation) มาไว้เป็นปุ่มแรกเสมอ (สำหรับพนักงานจริง)
   const userVisibleLocations = (() => {
-    const base = isManagerOrAdmin || isExecutiveReadOnly
+    const base = canSeeAllLocations
       ? sortedLocations
       : sortedLocations.filter(loc => effectiveUser?.locations?.includes(loc));
     if (userPrimaryLocation && base.includes(userPrimaryLocation)) {
@@ -1283,7 +1288,7 @@ export default function CheckinPage() {
       if (r.status !== 'occupied') return false;
       if ((r.unpaid_balance || 0) < 0.5) return false;
       const loc = r.location || 'ทั่วไป';
-      if (!isManagerOrAdmin && !userVisibleLocations.includes(loc)) return false;
+      if (!canSeeAllLocations && !userVisibleLocations.includes(loc)) return false;
       if (selectedLocationFilter && loc !== selectedLocationFilter) return false;
       if (r.group_info?.groupId) {
         if (seenUnpaidGroupIds.has(r.group_info.groupId)) return false;
@@ -1366,22 +1371,125 @@ export default function CheckinPage() {
       
       {/* แถบควบคุมด้านบนแบบประหยัดพื้นที่สูงสุด (รวมวันที่ + Close Day + กะทำงาน + ตัวกรองสถานที่ไว้ในกล่องเดียว) */}
       {isHousekeeper ? (
-        <div className="bg-white p-2 sm:p-2.5 rounded-xl shadow-xs border border-slate-200 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5">
-            <div className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></div>
-            <span className="text-xs sm:text-sm font-black text-slate-800">
-              วันนี้ {displayDate.toLocaleDateString('th-TH', { weekday: 'short', day: 'numeric', month: 'short' })}
-            </span>
+        <div className="bg-white p-2 sm:p-2.5 rounded-xl shadow-xs border border-slate-200 space-y-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <div className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></div>
+              <span className="text-xs sm:text-sm font-black text-slate-800">
+                วันนี้ {displayDate.toLocaleDateString('th-TH', { weekday: 'short', day: 'numeric', month: 'short' })}
+              </span>
+              {actualIsSupervisorOrAbove && (
+                <span className="text-[10px] font-black px-1.5 py-0.5 rounded-full bg-teal-50 text-teal-800 border border-teal-200">
+                  ทุกสถานที่ ({userVisibleLocations.length})
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={toggleHkSound}
+                title="เปิด/ปิดเสียงกระดิ่งและสั่นแจ้งเตือนเมื่อมีห้องรอตรวจหรือห้องต้องรีบทำความสะอาด"
+                className={`flex items-center gap-1 px-2 py-1 text-[10.5px] font-bold rounded-lg border transition-colors cursor-pointer ${
+                  hkSoundEnabled
+                    ? 'bg-emerald-600 text-white border-emerald-600 shadow-2xs'
+                    : 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
+                }`}
+              >
+                {hkSoundEnabled ? '🔔เสียงแจ้งเตือน' : '🔕เปิดเสียง'}
+              </button>
+              <span className="text-xs text-slate-500 font-medium hidden sm:inline">({effectiveUser?.name})</span>
+              <button
+                onClick={handleLogout}
+                className="text-rose-600 bg-rose-50 hover:bg-rose-100 font-bold text-[11px] px-2.5 py-1 rounded-lg border border-rose-200 transition-colors cursor-pointer"
+              >
+                🚪 ออกจากระบบ
+              </button>
+            </div>
           </div>
-          <div className="flex items-center gap-1.5">
-            <span className="text-xs text-slate-500 font-medium hidden sm:inline">({effectiveUser?.name})</span>
-            <button
-              onClick={handleLogout}
-              className="text-rose-600 bg-rose-50 hover:bg-rose-100 font-bold text-[11px] px-2.5 py-1 rounded-lg border border-rose-200 transition-colors"
-            >
-              🚪 ออกจากระบบ
-            </button>
-          </div>
+
+          {/* ตัวกรองสถานที่สำหรับมุมมองแม่บ้าน (แสดงเมื่อเห็นได้มากกว่า 1 สถานที่ เช่น ผู้ตรวจสอบขึ้นไปที่สวมมุมมองแม่บ้าน) */}
+          {!loading && userVisibleLocations.length > 1 && (
+            <div className="pt-1.5 border-t border-slate-100 flex flex-wrap items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setSelectedLocationFilter(null)}
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-colors border cursor-pointer ${
+                  selectedLocationFilter === null
+                    ? "bg-teal-700 text-white border-teal-700 shadow-2xs"
+                    : "bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100"
+                }`}
+              >
+                ทั้งหมด ({userVisibleLocations.length} แห่ง)
+              </button>
+              {userVisibleLocations.map(loc => {
+                const isSelected = selectedLocationFilter === loc;
+                const st = locationStatsMap[loc] || { available: 0, occupied: 0, dirty: 0, reserved: 0, netRevenue: 0 };
+                return (
+                  <button
+                    key={loc}
+                    type="button"
+                    onClick={() => setSelectedLocationFilter(loc)}
+                    className={`px-2 py-1 rounded-lg text-[11px] font-bold transition-all flex items-center gap-1 border cursor-pointer ${
+                      isSelected
+                        ? "bg-blue-600 text-white border-blue-600 shadow-2xs"
+                        : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100"
+                    }`}
+                  >
+                    <span>📍{loc}</span>
+                    {st.dirty > 0 ? (
+                      <span
+                        className={`text-[9.5px] font-black px-1 py-0.2 rounded ${
+                          isSelected ? "bg-amber-300 text-amber-950" : "bg-orange-100 text-orange-800 border border-orange-200"
+                        }`}
+                      >
+                        รอทำ {st.dirty}
+                      </span>
+                    ) : (
+                      <span
+                        className={`text-[9.5px] font-semibold px-1 py-0.2 rounded ${
+                          isSelected ? "bg-blue-700 text-blue-50" : "bg-white text-slate-500 border border-slate-200/70"
+                        }`}
+                      >
+                        {st.available}/{st.occupied}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {/* แถบด่วน: ห้องที่รอแม่บ้านตรวจสอบก่อนเช็คเอาท์ */}
+          {(() => {
+            const visibleInspections = pendingInspections.filter(insp => {
+              const loc = insp.location || "ไม่มีสถานที่";
+              if (!canSeeAllLocations && userVisibleLocations.length > 0 && !userVisibleLocations.includes(loc)) return false;
+              if (selectedLocationFilter && loc !== selectedLocationFilter) return false;
+              return true;
+            });
+            if (visibleInspections.length === 0) return null;
+            return (
+              <div className="bg-purple-700 text-white rounded-xl px-3 py-2 shadow-md border border-purple-400 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-black">
+                  <span className="animate-bounce inline-block">🔔</span>
+                  <span>รอตรวจห้องก่อนเช็คเอาท์ ({visibleInspections.length} ห้อง):</span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {visibleInspections.map(insp => (
+                    <button
+                      key={insp.id}
+                      type="button"
+                      onClick={() => setActiveInspection(insp)}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white hover:bg-purple-50 text-purple-900 text-xs font-black shadow-2xs active:scale-95 transition-all cursor-pointer"
+                    >
+                      <span>🔍 ห้อง {insp.room_no}{insp.location ? ` (${insp.location})` : ''}</span>
+                      <span className="bg-purple-600 text-white text-[10px] px-1.5 py-0.5 rounded">ส่งผลตรวจ</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            );
+          })()}
         </div>
       ) : (
         <div className="bg-white p-2 sm:p-2.5 rounded-xl shadow-xs border border-slate-200 space-y-1.5">
@@ -1574,10 +1682,10 @@ export default function CheckinPage() {
           )}
 
           {/* บรรทัดที่ 2: ปุ่มเลือกสถานที่ (ปุ่มกอง) + สลับตาราง/แผนผัง ในแถวเดียวกัน */}
-          {!loading && (isManagerOrAdmin ? sortedLocations.length > 0 : userVisibleLocations.length > 0) && (
+          {!loading && (canSeeAllLocations ? sortedLocations.length > 0 : userVisibleLocations.length > 0) && (
             <div className="pt-1.5 border-t border-slate-100 flex flex-wrap items-center justify-between gap-1.5">
               <div className="flex flex-wrap items-center gap-1">
-                {(isManagerOrAdmin ? sortedLocations : userVisibleLocations).map(loc => {
+                {(canSeeAllLocations ? sortedLocations : userVisibleLocations).map(loc => {
                   const isPrimary = userPrimaryLocation === loc;
                   const isSelected = selectedLocationFilter === loc;
                   const st = locationStatsMap[loc] || { available: 0, occupied: 0, dirty: 0, reserved: 0, netRevenue: 0 };
@@ -1631,7 +1739,7 @@ export default function CheckinPage() {
                   );
                 })}
 
-                {(isManagerOrAdmin ? sortedLocations.length > 1 : userVisibleLocations.length > 1) && (
+                {(canSeeAllLocations ? sortedLocations.length > 1 : userVisibleLocations.length > 1) && (
                   <button
                     type="button"
                     onClick={() => setSelectedLocationFilter(null)}
@@ -1662,7 +1770,7 @@ export default function CheckinPage() {
                     <span>{showUnpaidSummary ? "▲" : "▼"}</span>
                   </button>
                 )}
-                {(isHousekeeper || isManagerOrAdmin || authUser?.can_clean || activeShift?.can_clean) && dateOffset === 0 && (
+                {(isHousekeeper || actualIsSupervisorOrAbove || authUser?.can_clean || activeShift?.can_clean) && dateOffset === 0 && (
                   <button
                     type="button"
                     onClick={toggleHkSound}
@@ -1785,7 +1893,7 @@ export default function CheckinPage() {
 
       {loading ? (
         <div className="text-center py-20 text-slate-500">กำลังโหลดข้อมูล...</div>
-      ) : !isManagerOrAdmin && userVisibleLocations.length === 0 ? (
+      ) : !canSeeAllLocations && userVisibleLocations.length === 0 ? (
         <div className="text-center py-16 bg-white rounded-2xl border border-slate-200 p-6">
           <div className="text-4xl mb-2">🔒</div>
           <div className="text-base font-bold text-slate-700">ยังไม่ได้รับการกำหนดสถานที่ดูแล</div>
@@ -1793,8 +1901,8 @@ export default function CheckinPage() {
         </div>
       ) : (
         <div className="space-y-4">
-          {(isManagerOrAdmin ? sortedLocations : userVisibleLocations).filter(loc => {
-            if (!isManagerOrAdmin && !userVisibleLocations.includes(loc)) {
+          {(canSeeAllLocations ? sortedLocations : userVisibleLocations).filter(loc => {
+            if (!canSeeAllLocations && !userVisibleLocations.includes(loc)) {
               return false;
             }
             if (selectedLocationFilter) {
@@ -1838,7 +1946,7 @@ export default function CheckinPage() {
                         หลัก
                       </span>
                     )}
-                    {isStaff && !isPrimary && (
+                    {isStaff && !actualIsSupervisorOrAbove && !isPrimary && (
                       <span className="text-[9.5px] font-bold px-1.5 py-0.2 rounded-full bg-amber-100 text-amber-800 border border-amber-300">
                         สถานที่รอง (โอน/บัตร/ค้างชำระ)
                       </span>
