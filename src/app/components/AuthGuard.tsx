@@ -1,15 +1,20 @@
 "use client";
 
 import React, { useState, useEffect } from 'react';
-import { supabase } from '@/lib/supabase';
 import { inferShiftLocation } from '@/lib/cashHandover';
 import { UserPermissions, resolveEffectivePermissions, canAccessPath } from '@/lib/permissions';
+import {
+  changeOwnPinRpc,
+  formatPinRetryMessage,
+  loginWithPinRpc,
+  stripSensitiveStaffFields,
+} from '@/lib/staffAuth';
+import { logActivity } from '@/lib/activityLog';
 
 export interface AuthUser {
   id: string;
   name: string;
   role: string;
-  pin: string;
   read_only?: boolean;
   locations?: string[];
   primary_location?: string | null;
@@ -17,10 +22,20 @@ export interface AuthUser {
   permissions?: UserPermissions;
 }
 
+type ScreenMode = 'login' | 'self_change' | 'force_change' | 'change_done';
+
 export default function AuthGuard({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [loading, setLoading] = useState(true);
+  const [submitting, setSubmitting] = useState(false);
+
+  // สถานะหน้าล็อกอิน / เปลี่ยน PIN
+  const [screenMode, setScreenMode] = useState<ScreenMode>('login');
   const [pinInput, setPinInput] = useState('');
+  const [oldPinInput, setOldPinInput] = useState('');
+  const [newPinInput, setNewPinInput] = useState('');
+  const [confirmPinInput, setConfirmPinInput] = useState('');
+  const [pendingStaff, setPendingStaff] = useState<AuthUser | null>(null);
   const [errorMsg, setErrorMsg] = useState('');
 
   useEffect(() => {
@@ -50,8 +65,16 @@ export default function AuthGuard({ children }: { children: React.ReactNode }) {
       if (saved) {
         const parsed = JSON.parse(saved);
         if (parsed && typeof parsed === 'object' && parsed.role) {
-          const normalizedRole = String(parsed.role).toLowerCase();
-          const normalizedUser: AuthUser = { ...parsed, role: normalizedRole };
+          // ลบ field pin / pin_hash เก่าออกจาก localStorage อัตโนมัติ (โดยไม่เด้งผู้ใช้ที่ล็อกอินอยู่)
+          const hadSensitive = 'pin' in parsed || 'pin_hash' in parsed;
+          const cleaned = stripSensitiveStaffFields(parsed);
+          const normalizedRole = String(cleaned.role).toLowerCase();
+          const normalizedUser: AuthUser = { ...(cleaned as AuthUser), role: normalizedRole };
+          if (hadSensitive) {
+            try {
+              localStorage.setItem('auth_user', JSON.stringify(normalizedUser));
+            } catch {}
+          }
           setUser(normalizedUser);
           // ผู้ใช้งานระดับ staff / housekeeper เข้าได้เฉพาะหน้า Check-in
           if (
@@ -76,7 +99,7 @@ export default function AuthGuard({ children }: { children: React.ReactNode }) {
           }
 
           // ตรวจสิทธิ์เข้าถึงหน้าตาม Permissions ที่กำหนด (เช่น supervisor ที่ปรับสิทธิ์เอง)
-          const effPerms = resolveEffectivePermissions(normalizedRole, parsed.permissions);
+          const effPerms = resolveEffectivePermissions(normalizedRole, normalizedUser.permissions);
           if (
             normalizedRole !== 'admin' &&
             normalizedRole !== 'staff' &&
@@ -98,7 +121,7 @@ export default function AuthGuard({ children }: { children: React.ReactNode }) {
           localStorage.removeItem('auth_user');
         }
       }
-    } catch (e) {
+    } catch {
       localStorage.removeItem('auth_user');
     } finally {
       setLoading(false);
@@ -110,93 +133,158 @@ export default function AuthGuard({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
+  const completeSessionLogin = (staffUser: AuthUser) => {
+    const safeUser: AuthUser = {
+      id: staffUser.id,
+      name: staffUser.name,
+      role: String(staffUser.role || 'staff').toLowerCase(),
+      read_only: Boolean(staffUser.read_only),
+      locations: staffUser.locations || [],
+      primary_location: staffUser.primary_location ?? null,
+      can_clean: Boolean(staffUser.can_clean),
+      permissions: staffUser.permissions,
+    };
+    localStorage.setItem('auth_user', JSON.stringify(safeUser));
+    setPinInput('');
+    setOldPinInput('');
+    setNewPinInput('');
+    setConfirmPinInput('');
+    setPendingStaff(null);
+    setScreenMode('login');
+    setUser(safeUser);
+
+    if (safeUser.role === 'staff' || safeUser.role === 'housekeeper') {
+      window.location.replace('/checkin');
+    } else if (
+      safeUser.role === 'executive' &&
+      window.location.pathname !== '/' &&
+      !window.location.pathname.startsWith('/audit') &&
+      !window.location.pathname.startsWith('/checkin')
+    ) {
+      window.location.replace('/');
+    }
+  };
+
+  const resetToLogin = () => {
+    setScreenMode('login');
+    setPinInput('');
+    setOldPinInput('');
+    setNewPinInput('');
+    setConfirmPinInput('');
+    setPendingStaff(null);
+    setErrorMsg('');
+  };
+
   const handleLogin = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
-    if (pinInput.length !== 4) return;
-    setLoading(true);
+    if (pinInput.length !== 4 || submitting) return;
+    setSubmitting(true);
     setErrorMsg('');
 
     try {
-      const { data, error } = await supabase
-        .from('staff')
-        .select('id, name, role, pin')
-        .eq('pin', pinInput)
-        .limit(1)
-        .maybeSingle();
+      const result = await loginWithPinRpc(pinInput, (name, locations) =>
+        inferShiftLocation(name, null, locations ?? undefined)
+      );
 
-      if ( error || !data) {
-        setErrorMsg('รหัส PIN ไม่ถูกต้อง');
+      if (!result.ok || !result.staff) {
+        if (result.error === 'RATE_LIMITED') {
+          setErrorMsg(formatPinRetryMessage(result.retry_after));
+        } else if (result.error === 'RPC_ERROR') {
+          setErrorMsg('ไม่สามารถเชื่อมต่อระบบยืนยันตัวตนได้ กรุณาลองใหม่อีกครั้ง');
+        } else {
+          setErrorMsg('รหัส PIN ไม่ถูกต้อง');
+        }
         setPinInput('');
-        setLoading(false);
-      } else {
-        const [{ data: roData }, { data: permData }, { data: customRoleData }] = await Promise.all([
-          supabase.from('system_settings').select('value').eq('key', 'staff_read_only').maybeSingle(),
-          supabase.from('system_settings').select('value').eq('key', 'staff_permissions').maybeSingle(),
-          supabase.from('system_settings').select('value').eq('key', 'staff_custom_roles').maybeSingle(),
-        ]);
-        const isExecReadOnly =
-          Boolean(roData?.value?.[data.id]) || String(data.role || '').toLowerCase() === 'executive';
-        const customRole = customRoleData?.value?.[data.id];
-        const normalizedRole = isExecReadOnly
-          ? 'executive'
-          : String(customRole || data.role || 'staff').toLowerCase();
-        const resolvedPermissions = resolveEffectivePermissions(
-          normalizedRole,
-          permData?.value?.[data.id]
-        );
-        let locations: string[] = [];
-        let primary_location: string | null = null;
-        if (normalizedRole === 'staff' || normalizedRole === 'housekeeper') {
-          const [{ data: settings }, { data: primSettings }] = await Promise.all([
-            supabase.from('system_settings').select('value').eq('key', 'staff_locations').maybeSingle(),
-            supabase.from('system_settings').select('value').eq('key', 'staff_primary_locations').maybeSingle(),
-          ]);
-          if (settings && settings.value && settings.value[data.id]) {
-            locations = settings.value[data.id];
-          }
-          const savedPrim = primSettings?.value?.[data.id];
-          primary_location =
-            (savedPrim && locations.includes(savedPrim) ? savedPrim : null) ||
-            locations[0] ||
-            inferShiftLocation(data.name, null, locations);
-        }
-
-        let can_clean = false;
-        if (normalizedRole === 'staff') {
-          const { data: hk } = await supabase
-            .from('system_settings')
-            .select('value')
-            .eq('key', 'staff_housekeeping')
-            .maybeSingle();
-          can_clean = !!(hk && hk.value && hk.value[data.id]);
-        }
-
-        const authUser: AuthUser = {
-          ...data,
-          role: normalizedRole,
-          read_only: isExecReadOnly,
-          locations,
-          primary_location,
-          can_clean,
-          permissions: resolvedPermissions,
-        };
-        localStorage.setItem('auth_user', JSON.stringify(authUser));
-        setUser(authUser);
-        setLoading(false);
-        if (authUser.role === 'staff' || authUser.role === 'housekeeper') {
-          window.location.replace('/checkin');
-        } else if (
-          authUser.role === 'executive' &&
-          window.location.pathname !== '/' &&
-          !window.location.pathname.startsWith('/audit') &&
-          !window.location.pathname.startsWith('/checkin')
-        ) {
-          window.location.replace('/');
-        }
+        setSubmitting(false);
+        return;
       }
-    } catch (err) {
+
+      // หากแอดมินสั่งให้เปลี่ยน PIN ใหม่รอบถัดไป → ให้ตั้งรหัสใหม่ 4 หลักก่อนเข้าใช้งานทันที
+      if (result.must_change_pin) {
+        setOldPinInput(pinInput);
+        setPinInput('');
+        setNewPinInput('');
+        setConfirmPinInput('');
+        setPendingStaff(result.staff);
+        setScreenMode('force_change');
+        setSubmitting(false);
+        return;
+      }
+
+      setSubmitting(false);
+      completeSessionLogin(result.staff);
+    } catch {
       setErrorMsg('เกิดข้อผิดพลาดในการเชื่อมต่อ กรุณาลองใหม่อีกครั้ง');
-      setLoading(false);
+      setSubmitting(false);
+    }
+  };
+
+  const handleSubmitChangePin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (submitting) return;
+    setErrorMsg('');
+
+    if (oldPinInput.length !== 4) {
+      setErrorMsg('กรุณากรอกรหัส PIN เดิม 4 หลัก');
+      return;
+    }
+    if (newPinInput.length !== 4) {
+      setErrorMsg('กรุณากรอกรหัส PIN ใหม่ 4 หลัก');
+      return;
+    }
+    if (newPinInput === oldPinInput) {
+      setErrorMsg('รหัส PIN ใหม่ต้องไม่ซ้ำกับรหัสเดิม');
+      return;
+    }
+    if (newPinInput !== confirmPinInput) {
+      setErrorMsg('ยืนยันรหัส PIN ใหม่ไม่ตรงกัน กรุณากรอกอีกครั้ง');
+      setConfirmPinInput('');
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const isForced = screenMode === 'force_change';
+      const result = await changeOwnPinRpc(oldPinInput, newPinInput, (name, locations) =>
+        inferShiftLocation(name, null, locations ?? undefined)
+      );
+      if (!result.ok || !result.staff) {
+        setErrorMsg(result.message || 'เปลี่ยนรหัส PIN ไม่สำเร็จ');
+        if (result.error === 'INVALID_OLD_PIN') {
+          setOldPinInput('');
+        } else if (result.error === 'DUPLICATE_PIN' || result.error === 'SAME_PIN') {
+          setNewPinInput('');
+          setConfirmPinInput('');
+        }
+        setSubmitting(false);
+        return;
+      }
+
+      // บันทึกประวัติการเปลี่ยนรหัส (ห้ามบันทึกรหัส PIN ลง log เด็ดขาด)
+      logActivity({
+        category: 'settings',
+        action: 'UPDATE',
+        target: 'เปลี่ยนรหัส PIN',
+        staffName: result.staff.name,
+        details: isForced
+          ? `${result.staff.name} ตั้งรหัส PIN ใหม่ 4 หลักตามรอบบังคับเปลี่ยนเรียบร้อยแล้ว`
+          : `${result.staff.name} เปลี่ยนรหัส PIN 4 หลักด้วยตนเองที่หน้าเข้าสู่ระบบ`,
+      }).catch(() => {});
+
+      setOldPinInput('');
+      setNewPinInput('');
+      setConfirmPinInput('');
+      setSubmitting(false);
+
+      if (isForced) {
+        completeSessionLogin(result.staff);
+      } else {
+        setPendingStaff(result.staff);
+        setScreenMode('change_done');
+      }
+    } catch {
+      setErrorMsg('เกิดข้อผิดพลาดในการเชื่อมต่อ กรุณาลองใหม่อีกครั้ง');
+      setSubmitting(false);
     }
   };
 
@@ -205,6 +293,159 @@ export default function AuthGuard({ children }: { children: React.ReactNode }) {
   }
 
   if (!user) {
+    if (screenMode === 'change_done' && pendingStaff) {
+      return (
+        <div className="min-h-screen flex items-center justify-center bg-slate-50 p-4">
+          <div className="bg-white p-8 rounded-3xl shadow-xl border border-slate-100 w-full max-w-sm text-center space-y-5">
+            <div className="w-20 h-20 bg-emerald-50 rounded-full flex items-center justify-center mx-auto border border-emerald-200 text-4xl">
+              ✅
+            </div>
+            <div>
+              <h1 className="text-xl font-black text-slate-800">เปลี่ยนรหัส PIN สำเร็จ!</h1>
+              <p className="text-sm text-slate-500 mt-1">
+                บัญชี <b className="text-slate-800">{pendingStaff.name}</b> พร้อมใช้งานรหัส PIN ใหม่ 4 หลักแล้ว
+              </p>
+            </div>
+            <div className="space-y-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => completeSessionLogin(pendingStaff)}
+                className="w-full py-3.5 bg-emerald-600 text-white font-bold rounded-2xl hover:bg-emerald-700 transition-all shadow-md active:scale-[0.98] cursor-pointer"
+              >
+                เข้าสู่ระบบทันที ▶
+              </button>
+              <button
+                type="button"
+                onClick={resetToLogin}
+                className="w-full py-3 bg-slate-100 text-slate-700 font-bold rounded-2xl hover:bg-slate-200 transition-all text-sm cursor-pointer"
+              >
+                กลับหน้าเข้าสู่ระบบ
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    if (screenMode === 'self_change' || screenMode === 'force_change') {
+      const isForced = screenMode === 'force_change';
+      return (
+        <div className="min-h-screen flex items-center justify-center bg-slate-50 p-4">
+          <form
+            onSubmit={handleSubmitChangePin}
+            className="bg-white p-7 sm:p-8 rounded-3xl shadow-xl border border-slate-100 w-full max-w-sm text-center"
+          >
+            <div
+              className={`w-16 h-16 rounded-full flex items-center justify-center mx-auto mb-4 border text-3xl ${
+                isForced ? 'bg-amber-50 border-amber-200' : 'bg-indigo-50 border-indigo-200'
+              }`}
+            >
+              🔑
+            </div>
+            <h1 className="text-xl font-black text-slate-800">
+              {isForced ? 'ตั้งรหัส PIN ใหม่ 4 หลัก' : 'เปลี่ยนรหัส PIN ของตัวเอง'}
+            </h1>
+            <p className="text-slate-500 text-xs sm:text-sm mt-1 mb-5">
+              {isForced && pendingStaff ? (
+                <>
+                  สวัสดีคุณ <b className="text-slate-800">{pendingStaff.name}</b> เพื่อความปลอดภัย กรุณาตั้งรหัสใหม่ 4 หลักก่อนเข้าใช้งาน
+                </>
+              ) : (
+                'กรอกรหัส PIN เดิมเพื่อยืนยัน จากนั้นตั้งรหัสใหม่ 4 หลัก (ห้ามซ้ำรหัสเดิมหรือผู้อื่น)'
+              )}
+            </p>
+
+            <div className="space-y-3.5 text-left mb-5">
+              {!isForced && (
+                <div>
+                  <label className="block text-xs font-bold text-slate-600 mb-1">1. รหัส PIN เดิม (4 หลัก)</label>
+                  <input
+                    type="password"
+                    inputMode="numeric"
+                    autoComplete="off"
+                    maxLength={4}
+                    value={oldPinInput}
+                    onChange={e => setOldPinInput(e.target.value.replace(/\D/g, ''))}
+                    className="w-full text-center tracking-[0.8em] text-2xl py-3 px-2 rounded-2xl border-2 border-slate-200 focus:border-indigo-500 focus:ring-4 focus:ring-indigo-500/15 outline-none font-mono transition-all"
+                    placeholder="••••"
+                    autoFocus
+                  />
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-bold text-slate-600 mb-1">
+                  {isForced ? '1. รหัส PIN ใหม่ (4 หลัก)' : '2. รหัส PIN ใหม่ (4 หลัก)'}
+                </label>
+                <input
+                  type="password"
+                  inputMode="numeric"
+                  autoComplete="new-password"
+                  maxLength={4}
+                  value={newPinInput}
+                  onChange={e => setNewPinInput(e.target.value.replace(/\D/g, ''))}
+                  className="w-full text-center tracking-[0.8em] text-2xl py-3 px-2 rounded-2xl border-2 border-slate-200 focus:border-blue-500 focus:ring-4 focus:ring-blue-500/15 outline-none font-mono transition-all"
+                  placeholder="••••"
+                  autoFocus={isForced}
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-600 mb-1">
+                  {isForced ? '2. ยืนยันรหัส PIN ใหม่ (อีกครั้ง)' : '3. ยืนยันรหัส PIN ใหม่ (อีกครั้ง)'}
+                </label>
+                <input
+                  type="password"
+                  inputMode="numeric"
+                  autoComplete="new-password"
+                  maxLength={4}
+                  value={confirmPinInput}
+                  onChange={e => setConfirmPinInput(e.target.value.replace(/\D/g, ''))}
+                  className="w-full text-center tracking-[0.8em] text-2xl py-3 px-2 rounded-2xl border-2 border-slate-200 focus:border-blue-500 focus:ring-4 focus:ring-blue-500/15 outline-none font-mono transition-all"
+                  placeholder="••••"
+                />
+              </div>
+              <p className="text-[11px] text-slate-400 text-center">
+                แนะนำหลีกเลี่ยงเลขเดาง่าย เช่น 0000, 1234 หรือเลขซ้ำ 4 ตัว
+              </p>
+            </div>
+
+            {errorMsg && (
+              <p className="text-red-600 bg-red-50 border border-red-200 rounded-xl px-3 py-2 text-xs sm:text-sm mb-4 font-bold">
+                {errorMsg}
+              </p>
+            )}
+
+            <button
+              type="submit"
+              disabled={
+                submitting ||
+                oldPinInput.length !== 4 ||
+                newPinInput.length !== 4 ||
+                confirmPinInput.length !== 4
+              }
+              className="w-full py-3.5 bg-blue-600 text-white font-bold rounded-2xl hover:bg-blue-700 disabled:opacity-50 transition-all shadow-md active:scale-[0.98] cursor-pointer"
+            >
+              {submitting
+                ? 'กำลังบันทึก...'
+                : isForced
+                ? '✅ บันทึก PIN ใหม่และเข้าสู่ระบบ'
+                : '✅ ยืนยันเปลี่ยนรหัส PIN'}
+            </button>
+
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={resetToLogin}
+              className="w-full mt-2.5 py-2.5 text-slate-500 hover:text-slate-800 font-bold text-xs sm:text-sm transition-colors cursor-pointer"
+            >
+              ← กลับหน้าเข้าสู่ระบบ
+            </button>
+          </form>
+        </div>
+      );
+    }
+
     return (
       <div className="min-h-screen flex items-center justify-center bg-slate-50 p-4">
         <form onSubmit={handleLogin} className="bg-white p-8 rounded-3xl shadow-xl border border-slate-100 w-full max-w-sm text-center">
@@ -213,9 +454,11 @@ export default function AuthGuard({ children }: { children: React.ReactNode }) {
           </div>
           <h1 className="text-2xl font-black text-slate-800 mb-2">เข้าสู่ระบบ</h1>
           <p className="text-slate-500 mb-8 text-sm">Hotel PMS</p>
-          
-          <input 
+
+          <input
             type="password"
+            inputMode="numeric"
+            autoComplete="off"
             maxLength={4}
             value={pinInput}
             onChange={e => setPinInput(e.target.value.replace(/\D/g, ''))}
@@ -223,15 +466,32 @@ export default function AuthGuard({ children }: { children: React.ReactNode }) {
             placeholder="••••"
             autoFocus
           />
-          
-          {errorMsg && <p className="text-red-500 text-sm mb-6 font-bold">{errorMsg}</p>}
-          
-          <button 
+
+          {errorMsg && (
+            <p className="text-red-500 text-sm mb-5 font-bold">{errorMsg}</p>
+          )}
+
+          <button
             type="submit"
-            disabled={pinInput.length !== 4}
-            className="w-full py-4 bg-blue-600 text-white font-bold rounded-2xl hover:bg-blue-700 disabled:opacity-50 disabled:hover:bg-blue-600 transition-all shadow-md active:scale-[0.98]"
+            disabled={pinInput.length !== 4 || submitting}
+            className="w-full py-4 bg-blue-600 text-white font-bold rounded-2xl hover:bg-blue-700 disabled:opacity-50 disabled:hover:bg-blue-600 transition-all shadow-md active:scale-[0.98] cursor-pointer"
           >
-            เข้าสู่ระบบ
+            {submitting ? 'กำลังตรวจสอบ...' : 'เข้าสู่ระบบ'}
+          </button>
+
+          <button
+            type="button"
+            disabled={submitting}
+            onClick={() => {
+              setErrorMsg('');
+              setOldPinInput(pinInput);
+              setNewPinInput('');
+              setConfirmPinInput('');
+              setScreenMode('self_change');
+            }}
+            className="w-full mt-4 py-2.5 px-3 rounded-xl text-xs sm:text-sm font-bold text-indigo-700 bg-indigo-50/70 hover:bg-indigo-100 border border-indigo-200/80 transition-colors cursor-pointer"
+          >
+            🔑 เปลี่ยนรหัส PIN ของตัวเอง
           </button>
         </form>
       </div>

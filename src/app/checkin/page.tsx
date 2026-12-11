@@ -24,6 +24,7 @@ import {
   updateStayoverRoom,
 } from "@/lib/housekeeping";
 import { setStoredPreviewViewRole, usePreviewViewRole } from "@/lib/viewAs";
+import { verifyManagerPinRpc } from "@/lib/staffAuth";
 import { useSimulatedTime } from "@/contexts/SimulatedTimeContext";
 import { useShift } from "@/contexts/ShiftContext";
 import ShiftManager from "@/app/components/ShiftManager";
@@ -1071,13 +1072,9 @@ export default function CheckinPage() {
     setAdminPinError("");
 
     try {
-      const { data: staffData, error: staffErr } = await supabase
-        .from("staff")
-        .select("name, role")
-        .eq("pin", adminPin.trim())
-        .maybeSingle();
+      const staffData = await verifyManagerPinRpc(adminPin.trim());
 
-      if (staffErr || !staffData || (staffData.role !== "admin" && staffData.role !== "manager")) {
+      if (!staffData) {
         setAdminActionLoading(false);
         setAdminPinError("รหัส PIN ไม่ถูกต้อง หรือไม่มีสิทธิ์ (ต้องเป็น Admin/Manager เท่านั้น)");
         return;

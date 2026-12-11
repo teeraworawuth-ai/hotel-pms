@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { useShift } from "@/contexts/ShiftContext";
 import { supabase } from "@/lib/supabase";
 import { logActivity } from "@/lib/activityLog";
+import { findStaffByNameAndPinRpc, findStaffByPinRpc } from "@/lib/staffAuth";
 import { fetchActiveKeyDeposits, HeldKeyDepositRoom } from "@/lib/keyDeposit";
 import {
   CashHandover,
@@ -244,14 +245,9 @@ export default function ShiftManager({ compact = false, hideExpense = false }: S
       return;
     }
     const upperName = name.toUpperCase();
-    const { data: staffData, error: staffError } = await supabase
-      .from("staff")
-      .select("*")
-      .eq("name", upperName)
-      .eq("pin", pin)
-      .single();
+    const staffData = await findStaffByNameAndPinRpc(upperName, pin);
 
-    if (staffError || !staffData) {
+    if (!staffData) {
       setErrorMsg("ชื่อพนักงานหรือรหัส PIN ไม่ถูกต้อง");
       return;
     }
@@ -466,14 +462,9 @@ export default function ShiftManager({ compact = false, hideExpense = false }: S
 
     setCloseSaving(true);
 
-    const { data: staffData, error: staffError } = await supabase
-      .from("staff")
-      .select("*")
-      .eq("name", activeShift.staff_name)
-      .eq("pin", closePin)
-      .single();
+    const staffData = await findStaffByNameAndPinRpc(activeShift.staff_name, closePin);
 
-    if (staffError || !staffData) {
+    if (!staffData) {
       setCloseSaving(false);
       setErrorMsg("รหัส PIN พนักงานไม่ถูกต้อง (ต้องเป็น PIN ของเจ้าของกะ)");
       return;
@@ -481,12 +472,8 @@ export default function ShiftManager({ compact = false, hideExpense = false }: S
 
     let verifiedNextReceiverName: string | null = null;
     if (carriedNum > 0) {
-      const { data: recStaff, error: recErr } = await supabase
-        .from("staff")
-        .select("name")
-        .eq("pin", nextShiftReceiverPin.trim())
-        .maybeSingle();
-      if (recErr || !recStaff) {
+      const recStaff = await findStaffByPinRpc(nextShiftReceiverPin.trim());
+      if (!recStaff) {
         setCloseSaving(false);
         setErrorMsg("รหัส PIN ของพนักงานผู้รับมอบกะถัดไปไม่ถูกต้อง");
         return;

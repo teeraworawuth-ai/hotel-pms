@@ -16,6 +16,7 @@ import { Shift, useShift } from "@/contexts/ShiftContext";
 import { useSimulatedTime } from "@/contexts/SimulatedTimeContext";
 import { computeKeyDepositParts, fetchActiveKeyDeposits, HeldKeyDepositRoom } from "@/lib/keyDeposit";
 import { AnomalyReviewRecord, detectRoomAnomalySessions } from "@/lib/anomalySessions";
+import { findStaffByPinRpc } from "@/lib/staffAuth";
 import RoomAnomalyDetailModal, {
   AnomalyRoomData,
   getAuditViewerRole,
@@ -2711,11 +2712,7 @@ export default function DailyReport({
         setSignError("กรุณากรอกรหัส PIN ของพนักงานผู้รับเงินเพื่อยืนยัน");
         return;
       }
-      const { data: recStaff } = await supabase
-        .from("staff")
-        .select("name")
-        .eq("pin", receiverPin)
-        .maybeSingle();
+      const recStaff = await findStaffByPinRpc(receiverPin);
       if (!recStaff) {
         setSignSaving(false);
         setSignError("รหัส PIN ของพนักงานผู้รับเงินไม่ถูกต้อง");

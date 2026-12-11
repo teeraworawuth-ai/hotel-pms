@@ -13,6 +13,7 @@ import {
   inferShiftLocation,
 } from "@/lib/cashHandover";
 import { useSimulatedTime } from "@/contexts/SimulatedTimeContext";
+import { getStaffPublicRpc, stripSensitiveStaffFields } from "@/lib/staffAuth";
 
 export interface Shift {
   id: string;
@@ -138,8 +139,14 @@ export const ShiftProvider = ({ children }: { children: React.ReactNode }) => {
     let parsedUser: LoggedInUser | null = null;
     if (saved) {
       try {
-        const user = JSON.parse(saved);
-        parsedUser = user;
+        const rawUser = JSON.parse(saved);
+        if (rawUser && typeof rawUser === 'object') {
+          const hadPin = 'pin' in rawUser || 'pin_hash' in rawUser;
+          parsedUser = stripSensitiveStaffFields(rawUser) as LoggedInUser;
+          if (hadPin) {
+            localStorage.setItem('auth_user', JSON.stringify(parsedUser));
+          }
+        }
       } catch (e) {}
     }
 
@@ -285,12 +292,8 @@ export const ShiftProvider = ({ children }: { children: React.ReactNode }) => {
       } else {
         const shiftData: Shift = { ...chosen };
 
-        // ดึง Role ของพนักงานที่เปิดกะ
-        const { data: staffData } = await supabase
-          .from('staff')
-          .select('role')
-          .eq('id', shiftData.staff_id)
-          .single();
+        // ดึง Role ของพนักงานที่เปิดกะผ่าน RPC (ไม่อ่านตาราง staff โดยตรง)
+        const staffData = await getStaffPublicRpc(shiftData.staff_id);
         
         if (staffData) {
           shiftData.staff_role = staffData.role;

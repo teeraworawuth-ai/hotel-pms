@@ -375,10 +375,14 @@ export async function markLastClosedDrawerConsumed(
     );
 }
 
-/** ตรวจ PIN ผู้จัดการ/แอดมิน */
+/** ตรวจ PIN ผู้จัดการ/แอดมินผ่าน RPC ฝั่งเซิร์ฟเวอร์ (ไม่อ่านตาราง staff โดยตรง) */
 export async function verifyManagerPin(pin: string): Promise<{ name: string; role: string } | null> {
-  if (!pin) return null;
-  const { data } = await supabase.from("staff").select("name, role").eq("pin", pin).maybeSingle();
-  if (!data || (data.role !== "admin" && data.role !== "manager")) return null;
-  return { name: data.name, role: data.role };
+  const clean = String(pin || "").trim();
+  if (!clean) return null;
+  const { data, error } = await supabase.rpc("verify_manager_pin", { p_pin: clean });
+  if (error || !data || typeof data !== "object") return null;
+  const row = data as { name?: string; role?: string };
+  const role = String(row.role || "").toLowerCase();
+  if (role !== "admin" && role !== "manager") return null;
+  return { name: String(row.name || role), role };
 }
