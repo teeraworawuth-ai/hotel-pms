@@ -35,6 +35,24 @@ revoke all on table public.staff_backup_2026 from public, anon, authenticated;
 alter table if exists public.pin_rate_limits enable row level security;
 revoke all on table public.pin_rate_limits from public, anon, authenticated;
 
+-- 3.5) อัปเดตลำดับชั้นสิทธิ์บนเซิร์ฟเวอร์ให้ตรงกับหน้าเว็บ (executive = 70 อยู่เหนือ supervisor = 60 เพื่อกันไม่ให้ผู้ตรวจสอบแก้บัญชีผู้บริหาร)
+create or replace function public._staff_role_level(p_role text)
+returns integer
+language sql
+immutable
+as $$
+  select case lower(coalesce(p_role, 'staff'))
+    when 'admin' then 100
+    when 'manager' then 80
+    when 'executive' then 70
+    when 'supervisor' then 60
+    when 'staff' then 20
+    when 'housekeeper' then 10
+    else 20
+  end;
+$$;
+revoke all on function public._staff_role_level(text) from public, anon, authenticated;
+
 -- 4) ตรวจยืนยันว่าไม่มี policy เปิดค้างไว้บน public.staff (ควรคืนค่า 0 แถว)
 select schemaname, tablename, policyname, roles, cmd
 from pg_policies
