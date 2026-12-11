@@ -16,8 +16,10 @@ import {
   adminDeleteStaffRpc,
   adminRequirePinResetRpc,
   adminSaveStaffRpc,
+  generateRandomSafePin,
   listStaffPublicRpc,
   stripSensitiveStaffFields,
+  validateNewPinPattern,
 } from '@/lib/staffAuth';
 import { logActivity } from '@/lib/activityLog';
 
@@ -76,6 +78,7 @@ export default function StaffSettings() {
   // เก็บ PIN ยืนยันของผู้ดูแลไว้ในหน่วยความจำของแท็บนี้เท่านั้น (ไม่เก็บลง localStorage/sessionStorage)
   const [verifiedActorPin, setVerifiedActorPin] = useState('');
   const [modalActorPin, setModalActorPin] = useState('');
+  const [generatedStaffPin, setGeneratedStaffPin] = useState('');
   const [confirmAction, setConfirmAction] = useState<ConfirmPinAction | null>(null);
   const [confirmActorPin, setConfirmActorPin] = useState('');
   const [confirmIncludeSelf, setConfirmIncludeSelf] = useState(false);
@@ -184,6 +187,7 @@ export default function StaffSettings() {
 
   const handleOpenModal = (staff: Staff | null = null) => {
     setFormError('');
+    setGeneratedStaffPin('');
     setModalActorPin(verifiedActorPin);
     if (staff) {
       if (!canManageRole(actorRole, staff.role)) {
@@ -260,6 +264,13 @@ export default function StaffSettings() {
     if (editingStaff && cleanNewPin.length > 0 && cleanNewPin.length !== 4) {
       setFormError('หากต้องการเปลี่ยนรหัส PIN กรุณากรอกให้ครบ 4 หลัก (หรือเว้นว่างเพื่อใช้รหัสเดิม)');
       return;
+    }
+    if (cleanNewPin.length === 4) {
+      const patternErr = validateNewPinPattern(cleanNewPin);
+      if (patternErr) {
+        setFormError(patternErr);
+        return;
+      }
     }
     const actorPinToUse = (verifiedActorPin || modalActorPin).trim();
     if (actorPinToUse.length !== 4) {
@@ -728,19 +739,42 @@ export default function StaffSettings() {
                   />
                 </div>
                 <div>
-                  <label className="block text-sm font-bold text-slate-700 mb-1">
-                    {editingStaff ? 'ตั้งรหัส PIN ใหม่ (4 หลัก • เว้นว่าง = รหัสเดิม)' : 'รหัส PIN (4 หลัก)'}
-                  </label>
+                  <div className="flex items-center justify-between gap-1 mb-1">
+                    <label className="block text-sm font-bold text-slate-700">
+                      {editingStaff ? 'ตั้ง PIN ใหม่ (เว้นว่าง = เดิม)' : 'รหัส PIN (4 หลัก)'}
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const picked = generateRandomSafePin();
+                        setFormData(prev => ({ ...prev, pin: picked }));
+                        setGeneratedStaffPin(picked);
+                        setFormError('');
+                      }}
+                      className="text-[10.5px] font-bold px-2 py-0.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 cursor-pointer whitespace-nowrap"
+                    >
+                      🎲 สุ่ม
+                    </button>
+                  </div>
                   <input
                     type="password"
                     inputMode="numeric"
                     autoComplete="new-password"
                     maxLength={4}
                     value={formData.pin}
-                    onChange={e => setFormData({ ...formData, pin: e.target.value.replace(/\D/g, '') })}
+                    onChange={e => {
+                      setFormData({ ...formData, pin: e.target.value.replace(/\D/g, '') });
+                      setGeneratedStaffPin('');
+                    }}
                     className="w-full p-2.5 rounded-xl border border-slate-200 focus:border-blue-500 outline-none tracking-widest font-mono text-base font-bold"
                     placeholder={editingStaff ? 'เว้นว่าง = ใช้รหัสเดิม' : '••••'}
                   />
+                  {generatedStaffPin && (
+                    <p className="text-[11px] font-bold text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2 py-1 mt-1">
+                      รหัสที่สุ่ม: <span className="font-mono tracking-widest font-black">{generatedStaffPin}</span> (จดก่อนบันทึก)
+                    </p>
+                  )}
+                  <p className="text-[10px] text-slate-400 mt-1">ห้ามเลขเหมือนกัน ≥ 3 หลัก หรือเลขเรียง 4 หลัก</p>
                 </div>
               </div>
 

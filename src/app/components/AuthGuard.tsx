@@ -6,8 +6,10 @@ import { UserPermissions, resolveEffectivePermissions, canAccessPath } from '@/l
 import {
   changeOwnPinRpc,
   formatPinRetryMessage,
+  generateRandomSafePin,
   loginWithPinRpc,
   stripSensitiveStaffFields,
+  validateNewPinPattern,
 } from '@/lib/staffAuth';
 import { logActivity } from '@/lib/activityLog';
 
@@ -36,6 +38,8 @@ export default function AuthGuard({ children }: { children: React.ReactNode }) {
   const [newPinInput, setNewPinInput] = useState('');
   const [confirmPinInput, setConfirmPinInput] = useState('');
   const [pendingStaff, setPendingStaff] = useState<AuthUser | null>(null);
+  const [suggestedPin, setSuggestedPin] = useState('');
+  const [rejectStreak, setRejectStreak] = useState(0);
   const [errorMsg, setErrorMsg] = useState('');
 
   useEffect(() => {
@@ -172,6 +176,8 @@ export default function AuthGuard({ children }: { children: React.ReactNode }) {
     setNewPinInput('');
     setConfirmPinInput('');
     setPendingStaff(null);
+    setSuggestedPin('');
+    setRejectStreak(0);
     setErrorMsg('');
   };
 
@@ -236,6 +242,12 @@ export default function AuthGuard({ children }: { children: React.ReactNode }) {
       setErrorMsg('รหัส PIN ใหม่ต้องไม่ซ้ำกับรหัสเดิม');
       return;
     }
+    const patternErr = validateNewPinPattern(newPinInput);
+    if (patternErr) {
+      setErrorMsg(patternErr);
+      setSuggestedPin('');
+      return;
+    }
     if (newPinInput !== confirmPinInput) {
       setErrorMsg('ยืนยันรหัส PIN ใหม่ไม่ตรงกัน กรุณากรอกอีกครั้ง');
       setConfirmPinInput('');
@@ -250,17 +262,48 @@ export default function AuthGuard({ children }: { children: React.ReactNode }) {
       );
       if (!result.ok || !result.staff) {
         setErrorMsg(result.message || 'เปลี่ยนรหัส PIN ไม่สำเร็จ');
+        setSuggestedPin('');
         if (result.error === 'INVALID_OLD_PIN') {
           setOldPinInput('');
-        } else if (result.error === 'DUPLICATE_PIN' || result.error === 'SAME_PIN') {
+        } else if (
+          result.error === 'DUPLICATE_PIN' ||
+          result.error === 'PIN_NOT_ALLOWED' ||
+          result.error === 'SAME_PIN' ||
+          result.error === 'WEAK_PIN'
+        ) {
           setNewPinInput('');
           setConfirmPinInput('');
+          if (result.error === 'DUPLICATE_PIN' || result.error === 'PIN_NOT_ALLOWED') {
+            const nextStreak = rejectStreak + 1;
+            setRejectStreak(nextStreak);
+            if (nextStreak >= 3) {
+              const actorLabel = result.staff_name || pendingStaff?.name || 'ไม่ระบุชื่อ';
+              logActivity({
+                category: 'settings',
+                action: 'ACTION',
+                target: 'แจ้งเตือนการเปลี่ยน PIN',
+                staffName: actorLabel,
+                details: `${actorLabel} พยายามตั้งรหัส PIN ใหม่ที่ไม่ผ่านเงื่อนไขติดต่อกัน ${nextStreak} ครั้ง`,
+              }).catch(() => {});
+            }
+          }
+        } else if (result.error === 'RATE_LIMITED') {
+          const actorLabel = result.staff_name || pendingStaff?.name || 'ไม่ระบุชื่อ';
+          logActivity({
+            category: 'settings',
+            action: 'ACTION',
+            target: 'ล็อกชั่วคราว: เปลี่ยน PIN',
+            staffName: actorLabel,
+            details: `${actorLabel} ถูกล็อกการเปลี่ยนรหัส PIN ชั่วคราวเนื่องจากทำรายการไม่ผ่านหลายครั้งติดกัน`,
+          }).catch(() => {});
         }
         setSubmitting(false);
         return;
       }
 
       // บันทึกประวัติการเปลี่ยนรหัส (ห้ามบันทึกรหัส PIN ลง log เด็ดขาด)
+      setSuggestedPin('');
+      setRejectStreak(0);
       logActivity({
         category: 'settings',
         action: 'UPDATE',
@@ -351,7 +394,7 @@ export default function AuthGuard({ children }: { children: React.ReactNode }) {
                   สวัสดีคุณ <b className="text-slate-800">{pendingStaff.name}</b> เพื่อความปลอดภัย กรุณาตั้งรหัสใหม่ 4 หลักก่อนเข้าใช้งาน
                 </>
               ) : (
-                'กรอกรหัส PIN เดิมเพื่อยืนยัน จากนั้นตั้งรหัสใหม่ 4 หลัก (ห้ามซ้ำรหัสเดิมหรือผู้อื่น)'
+                'กรอกรหัส PIN เดิมเพื่อยืนยัน จากนั้นตั้งรหัสใหม่ 4 หลักที่ไม่เดาง่าย'
               )}
             </p>
 
@@ -374,20 +417,50 @@ export default function AuthGuard({ children }: { children: React.ReactNode }) {
               )}
 
               <div>
-                <label className="block text-xs font-bold text-slate-600 mb-1">
-                  {isForced ? '1. รหัส PIN ใหม่ (4 หลัก)' : '2. รหัส PIN ใหม่ (4 หลัก)'}
-                </label>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-xs font-bold text-slate-600">
+                    {isForced ? '1. รหัส PIN ใหม่ (4 หลัก)' : '2. รหัส PIN ใหม่ (4 หลัก)'}
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      let picked = generateRandomSafePin();
+                      for (let i = 0; i < 10 && picked === oldPinInput; i++) {
+                        picked = generateRandomSafePin();
+                      }
+                      setNewPinInput(picked);
+                      setConfirmPinInput(picked);
+                      setSuggestedPin(picked);
+                      setErrorMsg('');
+                    }}
+                    className="text-[11px] font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 px-2 py-0.5 rounded-lg transition-colors cursor-pointer"
+                  >
+                    🎲 สุ่มรหัส 4 หลัก
+                  </button>
+                </div>
                 <input
                   type="password"
                   inputMode="numeric"
                   autoComplete="new-password"
                   maxLength={4}
                   value={newPinInput}
-                  onChange={e => setNewPinInput(e.target.value.replace(/\D/g, ''))}
+                  onChange={e => {
+                    setNewPinInput(e.target.value.replace(/\D/g, ''));
+                    setSuggestedPin('');
+                  }}
                   className="w-full text-center tracking-[0.8em] text-2xl py-3 px-2 rounded-2xl border-2 border-slate-200 focus:border-blue-500 focus:ring-4 focus:ring-blue-500/15 outline-none font-mono transition-all"
                   placeholder="••••"
                   autoFocus={isForced}
                 />
+                {suggestedPin && (
+                  <div className="mt-1.5 px-3 py-1.5 rounded-xl bg-amber-50 border border-amber-300 text-center text-xs text-amber-950 font-bold">
+                    รหัสที่สุ่มให้:{' '}
+                    <span className="font-mono text-base tracking-[0.25em] font-black">{suggestedPin}</span>
+                    <span className="block text-[10px] font-medium text-amber-800">
+                      กรุณาจดจำไว้ก่อนกดปุ่มยืนยันด้านล่าง
+                    </span>
+                  </div>
+                )}
               </div>
 
               <div>
@@ -400,13 +473,16 @@ export default function AuthGuard({ children }: { children: React.ReactNode }) {
                   autoComplete="new-password"
                   maxLength={4}
                   value={confirmPinInput}
-                  onChange={e => setConfirmPinInput(e.target.value.replace(/\D/g, ''))}
+                  onChange={e => {
+                    setConfirmPinInput(e.target.value.replace(/\D/g, ''));
+                    setSuggestedPin('');
+                  }}
                   className="w-full text-center tracking-[0.8em] text-2xl py-3 px-2 rounded-2xl border-2 border-slate-200 focus:border-blue-500 focus:ring-4 focus:ring-blue-500/15 outline-none font-mono transition-all"
                   placeholder="••••"
                 />
               </div>
               <p className="text-[11px] text-slate-400 text-center">
-                แนะนำหลีกเลี่ยงเลขเดาง่าย เช่น 0000, 1234 หรือเลขซ้ำ 4 ตัว
+                ห้ามมีตัวเลขเหมือนกันตั้งแต่ 3 หลักขึ้นไป (เช่น 1112, 1211) และห้ามเลขเรียง 4 หลัก (เช่น 1234, 9876)
               </p>
             </div>
 

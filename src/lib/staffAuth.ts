@@ -41,9 +41,58 @@ export interface LoginWithPinResult {
 export interface ChangePinResult {
   ok: boolean;
   staff?: SanitizedAuthUser;
+  staff_name?: string;
   error?: string;
   retry_after?: number;
   message?: string;
+}
+
+/** ตรวจรูปแบบรหัส PIN ใหม่ฝั่งหน้าเว็บ (ตรงกับฝั่งเซิร์ฟเวอร์): ต้องเป็นเลข 4 หลัก, ห้ามมีเลขเหมือนกัน ≥ 3 หลัก, ห้ามเลขเรียง 4 หลัก */
+export function validateNewPinPattern(pin: string): string | null {
+  const clean = String(pin || '').trim();
+  if (!/^[0-9]{4}$/.test(clean)) {
+    return 'กรุณากรอกรหัส PIN ใหม่เป็นตัวเลข 4 หลัก';
+  }
+  const counts: Record<string, number> = {};
+  for (const ch of clean) {
+    counts[ch] = (counts[ch] || 0) + 1;
+    if (counts[ch] >= 3) {
+      return 'ไม่สามารถใช้รหัสนี้ได้ (ห้ามมีตัวเลขเหมือนกันตั้งแต่ 3 หลักขึ้นไป เช่น 1112, 1211)';
+    }
+  }
+  if ('0123456789'.includes(clean) || '9876543210'.includes(clean)) {
+    return 'ไม่สามารถใช้รหัสนี้ได้ (ห้ามเลขเรียงต่อเนื่อง 4 หลัก เช่น 1234, 9876)';
+  }
+  return null;
+}
+
+/** สุ่มรหัส PIN 4 หลักที่ปลอดภัยบนฝั่งเบราว์เซอร์ (ไม่ยิง API จนกว่าผู้ใช้จะกดยืนยัน) */
+export function generateRandomSafePin(): string {
+  const buf = new Uint32Array(1);
+  for (let i = 0; i < 100; i++) {
+    let num: number;
+    if (typeof window !== 'undefined' && window.crypto?.getRandomValues) {
+      window.crypto.getRandomValues(buf);
+      num = buf[0] % 10000;
+    } else {
+      num = Math.floor(Math.random() * 10000);
+    }
+    const candidate = String(num).padStart(4, '0');
+    if (!validateNewPinPattern(candidate)) {
+      return candidate;
+    }
+  }
+  return '4829';
+}
+
+function formatRpcFailure(error: { code?: string; message?: string } | null, fallback: string): string {
+  if (!error) return fallback;
+  const code = String(error.code || '');
+  const msg = String(error.message || '');
+  if (code === '57014' || msg.toLowerCase().includes('timeout')) {
+    return 'ระบบใช้เวลาตรวจสอบนานเกินกำหนด (timeout) กรุณาลองใหม่อีกครั้ง';
+  }
+  return msg ? `${fallback} (${code ? `${code}: ` : ''}${msg})` : fallback;
 }
 
 export interface AdminStaffActionResult {
@@ -138,17 +187,24 @@ export async function changeOwnPinRpc(
     p_new_pin: newPin.trim(),
   });
   if (error || !data || typeof data !== 'object') {
-    return { ok: false, error: 'RPC_ERROR', message: 'ไม่สามารถเชื่อมต่อระบบเปลี่ยนรหัสได้ กรุณาลองใหม่' };
+    return {
+      ok: false,
+      error: error?.code === '57014' ? 'TIMEOUT' : 'RPC_ERROR',
+      message: formatRpcFailure(error, 'ไม่สามารถเปลี่ยนรหัส PIN ได้'),
+    };
   }
   const payload = data as any;
   if (!payload.ok) {
     return {
       ok: false,
+      staff_name: payload.staff_name ? String(payload.staff_name) : undefined,
       error: String(payload.error || 'FAILED'),
       retry_after: typeof payload.retry_after === 'number' ? payload.retry_after : undefined,
       message:
         payload.error === 'RATE_LIMITED'
           ? formatPinRetryMessage(payload.retry_after)
+          : payload.error === 'DUPLICATE_PIN' || payload.error === 'PIN_NOT_ALLOWED'
+          ? 'ไม่สามารถใช้รหัส PIN นี้ได้ กรุณาเลือกรหัสอื่น'
           : String(payload.message || 'เปลี่ยนรหัส PIN ไม่สำเร็จ'),
     };
   }
@@ -247,7 +303,11 @@ export async function adminSaveStaffRpc(params: {
     p_must_change_pin: params.mustChangePin === undefined ? null : params.mustChangePin,
   });
   if (error || !data || typeof data !== 'object') {
-    return { ok: false, error: 'RPC_ERROR', message: error?.message || 'บันทึกข้อมูลไม่สำเร็จ' };
+    return {
+      ok: false,
+      error: error?.code === '57014' ? 'TIMEOUT' : 'RPC_ERROR',
+      message: formatRpcFailure(error, 'บันทึกข้อมูลไม่สำเร็จ'),
+    };
   }
   const payload = data as any;
   return {
@@ -259,6 +319,8 @@ export async function adminSaveStaffRpc(params: {
     message:
       payload.error === 'RATE_LIMITED'
         ? formatPinRetryMessage(payload.retry_after)
+        : payload.error === 'DUPLICATE_PIN' || payload.error === 'PIN_NOT_ALLOWED'
+        ? 'ไม่สามารถใช้รหัส PIN นี้ได้ กรุณาเลือกรหัสอื่น'
         : payload.message
         ? String(payload.message)
         : undefined,

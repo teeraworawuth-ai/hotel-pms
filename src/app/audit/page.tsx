@@ -73,13 +73,14 @@ export default function AuditPage() {
       const isAllowedTab = (t: AuditTab) => {
         if (t === "daily") return allowDaily;
         if (t === "consolidation") return allowConsol;
+        if (t === "booking" && supCheckinOnly) return false;
         return allowOthers;
       };
 
       const pickFallback = (): AuditTab => {
         if (allowDaily) return "daily";
         if (allowConsol) return "consolidation";
-        return "booking";
+        return supCheckinOnly ? "anomaly" : "booking";
       };
 
       if (
@@ -178,7 +179,7 @@ export default function AuditPage() {
 
           {moreMenuOpen && (
             <div className="absolute right-0 mt-2 w-full sm:w-72 bg-white rounded-xl shadow-xl border border-slate-200 py-1.5 z-50">
-              {SECONDARY_TABS.map((item) => (
+              {SECONDARY_TABS.filter((item) => !(isSupervisorCheckinOnly && item.id === "booking")).map((item) => (
                 <button
                   key={item.id}
                   type="button"
@@ -242,7 +243,7 @@ export default function AuditPage() {
       <div id="audit-page-content" className="mt-6 print:mt-0">
         {activeTab === "daily" && canViewDaily && <DailyReport dateOffset={dateOffset} onChangeDateOffset={setDateOffset} />}
         {activeTab === "consolidation" && canViewConsolidation && <CashConsolidationView dateOffset={dateOffset} />}
-        {activeTab === "booking" && canViewOthers && <BookingAdvanceReportView dateOffset={dateOffset} />}
+        {activeTab === "booking" && canViewOthers && !isSupervisorCheckinOnly && <BookingAdvanceReportView dateOffset={dateOffset} />}
         {activeTab === "housekeeping" && canViewOthers && <HousekeepingReport dateOffset={dateOffset} />}
         {activeTab === "guest" && canViewOthers && <GuestReport dateOffset={dateOffset} />}
         {activeTab === "anomaly" && canViewOthers && <HousekeepingOvertime dateOffset={dateOffset} />}
