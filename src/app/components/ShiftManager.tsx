@@ -76,7 +76,9 @@ export default function ShiftManager({ compact = false, hideExpense = false }: S
   const nextShiftReceiverSigRef = useRef<SignaturePadHandle>(null);
 
   const isExecutiveReadOnly = currentUser?.role === "executive";
+  // ยอดเงินสดในลิ้นชักแสดงเฉพาะแอดมิน/ผู้จัดการ ส่วนการสลับกะและเปิดกะข้ามสาขาอนุญาตถึงระดับผู้ตรวจสอบ (supervisor)
   const isMgr = !isExecutiveReadOnly && (!currentUser || currentUser.role === "admin" || currentUser.role === "manager");
+  const canSwitchShifts = isMgr || currentUser?.role === "supervisor";
   const staffPrimaryLocation =
     currentUser?.role === "staff"
       ? currentUser.primary_location ||
@@ -687,7 +689,7 @@ export default function ShiftManager({ compact = false, hideExpense = false }: S
               </>
             )}
           </div>
-          {isMgr && (
+          {canSwitchShifts && (
             <select
               value={activeShift.id}
               onChange={(e) => {
@@ -728,7 +730,7 @@ export default function ShiftManager({ compact = false, hideExpense = false }: S
                 ))}
             </select>
           )}
-          {isMgr && openShifts.length < availableLocations.length && (
+          {canSwitchShifts && openShifts.length < availableLocations.length && (
             <button
               type="button"
               onClick={() => setShowOpenModal(true)}
@@ -776,7 +778,7 @@ export default function ShiftManager({ compact = false, hideExpense = false }: S
               </div>
             )}
           </div>
-          {isMgr && (
+          {canSwitchShifts && (
             <select
               value={activeShift.id}
               onChange={(e) => {

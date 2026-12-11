@@ -4,6 +4,7 @@ import { useShift } from '@/contexts/ShiftContext';
 import { useSimulatedTime } from '@/contexts/SimulatedTimeContext';
 import { computeDeposit } from '@/lib/depositMath';
 import { logActivity } from '@/lib/activityLog';
+import { verifyCheckinApproverPin } from '@/lib/cashHandover';
 import FolioReceiptModal from './FolioReceiptModal';
 import TransferTimePicker, { formatDateTimeLocal } from './TransferTimePicker';
 import SlipScanResultBox, { recordUsedSlipRef, scanSlipFile } from './SlipScanResultBox';
@@ -894,10 +895,10 @@ export default function BillingModal({ roomId, roomNo, bookingId, onClose, onSuc
     if (!roomPin) return;
     setLoading(true);
     setRoomPinError('');
-    const { data: staffData, error } = await supabase.from('staff').select('role, name').eq('pin', roomPin).maybeSingle();
+    const staffData = await verifyCheckinApproverPin(roomPin);
     setLoading(false);
-    if (error || !staffData || (staffData.role !== 'admin' && staffData.role !== 'manager')) {
-      setRoomPinError('รหัส PIN ไม่ถูกต้อง หรือไม่มีสิทธิ์ (ต้องเป็น Admin/Manager)');
+    if (!staffData) {
+      setRoomPinError('รหัส PIN ไม่ถูกต้อง หรือไม่มีสิทธิ์ (ต้องเป็น Admin/Manager/ผู้ตรวจสอบ)');
       return;
     }
     setShowRoomPinPrompt(false);
@@ -1179,15 +1180,11 @@ export default function BillingModal({ roomId, roomNo, bookingId, onClose, onSuc
     }
     setLoading(true);
     setCancelExtraError('');
-    const { data: staffData, error: staffErr } = await supabase
-      .from('staff')
-      .select('role, name')
-      .eq('pin', cancelExtraPin)
-      .maybeSingle();
+    const staffData = await verifyCheckinApproverPin(cancelExtraPin);
 
-    if (staffErr || !staffData || (staffData.role !== 'admin' && staffData.role !== 'manager')) {
+    if (!staffData) {
       setLoading(false);
-      setCancelExtraError('รหัส PIN ไม่ถูกต้อง หรือไม่มีสิทธิ์ (ต้องเป็น Admin/Manager)');
+      setCancelExtraError('รหัส PIN ไม่ถูกต้อง หรือไม่มีสิทธิ์ (ต้องเป็น Admin/Manager/ผู้ตรวจสอบ)');
       return;
     }
 

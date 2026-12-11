@@ -50,13 +50,14 @@ export default function AuditPage() {
           const role = String(parsed?.role || "staff").toLowerCase();
           const perms = resolveEffectivePermissions(role, parsed?.permissions);
           if (role === "supervisor") {
-            // ผู้ดูแล / ผู้ตรวจสอบ: เปิดให้ดูรายงานการเงินได้เฉพาะ "ตารางเช็คอิน" เสมอ (ซ่อนส่วนส่งเงินสด/สรุปด้านบน)
+            // ผู้ดูแล / ผู้ตรวจสอบ: ดูรายงานการเงินได้เฉพาะ "ตารางเช็คอิน" (ซ่อนสรุป/ส่งเงินสด) และห้ามเห็น "รวมเงินสด 4 สาขา & ฝากธนาคาร"
             allowDaily = true;
+            allowConsol = false;
             supCheckinOnly = true;
           } else {
             allowDaily = perms.auditDaily;
+            allowConsol = perms.auditConsolidation;
           }
-          allowConsol = perms.auditConsolidation;
           allowOthers = perms.auditOtherReports;
         }
       } catch {}

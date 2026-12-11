@@ -375,10 +375,36 @@ export async function markLastClosedDrawerConsumed(
     );
 }
 
-/** ตรวจ PIN ผู้จัดการ/แอดมิน */
+/** ตรวจ PIN ผู้จัดการ/แอดมิน (สำหรับยืนยันส่งเงินสด / รายงานการเงิน / เติมเงิน) */
 export async function verifyManagerPin(pin: string): Promise<{ name: string; role: string } | null> {
-  if (!pin) return null;
-  const { data } = await supabase.from("staff").select("name, role").eq("pin", pin).maybeSingle();
-  if (!data || (data.role !== "admin" && data.role !== "manager")) return null;
-  return { name: data.name, role: data.role };
+  const clean = String(pin || "").trim();
+  if (!clean) return null;
+  const { data } = await supabase.from("staff").select("id, name, role").eq("pin", clean).maybeSingle();
+  if (!data) return null;
+  const [{ data: roData }, { data: customRoleData }] = await Promise.all([
+    supabase.from("system_settings").select("value").eq("key", "staff_read_only").maybeSingle(),
+    supabase.from("system_settings").select("value").eq("key", "staff_custom_roles").maybeSingle(),
+  ]);
+  const isReadOnly = Boolean((roData?.value as any)?.[data.id]) || String(data.role || "").toLowerCase() === "executive";
+  if (isReadOnly) return null;
+  const effRole = String((customRoleData?.value as any)?.[data.id] || data.role || "staff").toLowerCase();
+  if (effRole !== "admin" && effRole !== "manager") return null;
+  return { name: data.name, role: effRole };
+}
+
+/** ตรวจ PIN ผู้มีสิทธิ์แก้ไขรายการหน้า Check-in / บิลห้องพัก (Admin / Manager / Supervisor) */
+export async function verifyCheckinApproverPin(pin: string): Promise<{ name: string; role: string } | null> {
+  const clean = String(pin || "").trim();
+  if (!clean) return null;
+  const { data } = await supabase.from("staff").select("id, name, role").eq("pin", clean).maybeSingle();
+  if (!data) return null;
+  const [{ data: roData }, { data: customRoleData }] = await Promise.all([
+    supabase.from("system_settings").select("value").eq("key", "staff_read_only").maybeSingle(),
+    supabase.from("system_settings").select("value").eq("key", "staff_custom_roles").maybeSingle(),
+  ]);
+  const isReadOnly = Boolean((roData?.value as any)?.[data.id]) || String(data.role || "").toLowerCase() === "executive";
+  if (isReadOnly) return null;
+  const effRole = String((customRoleData?.value as any)?.[data.id] || data.role || "staff").toLowerCase();
+  if (effRole !== "admin" && effRole !== "manager" && effRole !== "supervisor") return null;
+  return { name: data.name, role: effRole };
 }

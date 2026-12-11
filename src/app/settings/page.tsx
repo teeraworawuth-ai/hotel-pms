@@ -14,6 +14,7 @@ import { PrimaryRoomType, inferPrimaryRoomType } from "@/lib/earlyCheckin";
 import { logActivity } from "@/lib/activityLog";
 import Link from "next/link";
 import { PREVIEW_ROLE_META, PreviewViewRole, usePreviewViewRole } from "@/lib/viewAs";
+import { resolveEffectivePermissions } from "@/lib/permissions";
 
 type Room = {
   id: string;
@@ -47,12 +48,10 @@ export default function SettingsPage() {
         const role = String(parsed?.role || 'staff').toLowerCase();
         setActualUserRole(role);
         if (role !== 'admin') {
-          const perms = parsed?.permissions;
-          const sys = perms ? Boolean(perms.pageSettingsSystem) : role === 'manager';
-          const usr = perms ? Boolean(perms.pageSettingsUsers) : (role === 'manager' || role === 'supervisor');
-          setCanManageSystem(sys);
-          setCanManageUsers(usr);
-          if (!sys && usr) {
+          const eff = resolveEffectivePermissions(role, parsed?.permissions);
+          setCanManageSystem(eff.pageSettingsSystem);
+          setCanManageUsers(eff.pageSettingsUsers);
+          if (!eff.pageSettingsSystem && eff.pageSettingsUsers) {
             setActiveTab('staff');
           }
         }
@@ -501,7 +500,9 @@ export default function SettingsPage() {
         </div>
       )}
 
-            {activeTab === 'pos' ? (
+      {(!canManageSystem && canManageUsers) || activeTab === 'staff' ? (
+        <StaffSettings />
+      ) : activeTab === 'pos' ? (
         <PosSettings />
       ) : activeTab === 'housekeeping' ? (
         <HousekeepingSettings />
@@ -515,8 +516,6 @@ export default function SettingsPage() {
           <hr className="border-slate-200" />
           <LateCheckoutSettings />
         </div>
-      ) : activeTab === 'staff' ? (
-        <StaffSettings />
       ) : (
         <>
           <div className="flex flex-col sm:flex-row gap-4 mb-4">

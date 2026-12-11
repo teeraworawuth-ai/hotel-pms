@@ -9,8 +9,8 @@ export type UserRole =
 export const ROLE_LEVEL: Record<string, number> = {
   admin: 100,
   manager: 80,
+  executive: 70,
   supervisor: 60,
-  executive: 50,
   staff: 20,
   housekeeper: 10,
 };
@@ -88,7 +88,7 @@ export function getDefaultPermissionsForRole(role?: string | null): UserPermissi
       auditConsolidation: false,
       auditOtherReports: true,
       pageDashboard: true,
-      pageBookings: true,
+      pageBookings: false,
       pageCheckin: true,
       pageEnergy: true,
       pageSmartPricing: false,
@@ -134,24 +134,46 @@ export function resolveEffectivePermissions(
   role?: string | null,
   custom?: Partial<UserPermissions> | null
 ): UserPermissions {
-  const base = getDefaultPermissionsForRole(role);
-  if (!custom) return base;
-  return {
-    ...base,
-    ...custom,
-  };
+  const r = String(role || "staff").toLowerCase();
+  const base = getDefaultPermissionsForRole(r);
+  const merged = custom ? { ...base, ...custom } : base;
+
+  // บังคับขอบเขตสิทธิ์หลักของระดับผู้ดูแล / ผู้ตรวจสอบ (Supervisor) ให้มีผลทันทีแม้ยังมีค่าเก่าค้างใน localStorage
+  if (r === "supervisor") {
+    return {
+      ...merged,
+      auditDaily: true,
+      auditConsolidation: false, // ห้ามเห็นรวมเงินสด 4 สาขา & ฝากธนาคารเด็ดขาด
+      auditOtherReports: custom?.auditOtherReports !== false,
+      pageBookings: false, // ซ่อนหน้า Booking
+      pageCheckin: true,
+      pageEnergy: true,
+      pageActivityLog: true,
+      pageSmartPricing: false,
+      pageSettingsSystem: false,
+      pageSettingsUsers: true,
+    };
+  }
+
+  return merged;
 }
 
 /**
  * ตรวจสอบว่า actorRole สามารถมองเห็นและจัดการ targetRole ได้หรือไม่
  * กฎ:
  * - admin (Level 100) เห็นและจัดการได้ทุกระดับ
+ * - supervisor (Level 60) เห็นและจัดการได้เฉพาะระดับ พนักงาน (staff) และ แม่บ้าน (housekeeper) เท่านั้น
  * - ระดับอื่นๆ เห็นและจัดการได้เฉพาะระดับที่ "ต่ำกว่า" ตนเองเท่านั้น (ไม่เห็นระดับเดียวกันและระดับสูงกว่า)
  */
 export function canManageRole(actorRole?: string | null, targetRole?: string | null): boolean {
-  const actorLvl = getRoleLevel(actorRole);
+  const actor = String(actorRole || "staff").toLowerCase();
+  const target = String(targetRole || "staff").toLowerCase();
+  const actorLvl = getRoleLevel(actor);
   if (actorLvl >= ROLE_LEVEL.admin) return true;
-  const targetLvl = getRoleLevel(targetRole);
+  if (actor === "supervisor") {
+    return target === "staff" || target === "housekeeper";
+  }
+  const targetLvl = getRoleLevel(target);
   return targetLvl < actorLvl;
 }
 

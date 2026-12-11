@@ -24,8 +24,8 @@ interface Staff {
 const ALL_ROLES_ORDERED: { value: UserRole; label: string; desc: string; badgeClass: string }[] = [
   { value: 'admin', label: 'แอดมิน / เจ้าของ (Admin)', desc: 'สิทธิ์สูงสุด จัดการได้ทุกระดับและทุกหน้า', badgeClass: 'bg-blue-100 text-blue-800 border-blue-300' },
   { value: 'manager', label: 'ผู้จัดการ (Manager)', desc: 'ดูแลงานจัดการทั้งหมด ยกเว้นระดับแอดมิน', badgeClass: 'bg-indigo-100 text-indigo-800 border-indigo-300' },
-  { value: 'supervisor', label: '🛡️ ผู้ดูแล / ผู้ตรวจสอบ (Supervisor)', desc: 'ดูแลส่วนออดิทตรวจสอบ & จัดการพนักงานระดับล่าง (ปรับสิทธิ์ย่อยได้)', badgeClass: 'bg-emerald-100 text-emerald-900 border-emerald-300' },
   { value: 'executive', label: '👁️ ผู้บริหาร (ดูอย่างเดียว)', desc: 'ดูได้ 3 หน้าหลัก ห้ามแก้ไขข้อมูล', badgeClass: 'bg-purple-100 text-purple-900 border-purple-300' },
+  { value: 'supervisor', label: '🛡️ ผู้ดูแล / ผู้ตรวจสอบ (Supervisor)', desc: 'แก้หน้า Check-in ได้เหมือนแอดมิน, ดู Energy/Log/ตารางเช็คอิน (ซ่อน Booking และรวมเงินสด 4 สาขา), จัดการพนักงาน–แม่บ้านได้', badgeClass: 'bg-emerald-100 text-emerald-900 border-emerald-300' },
   { value: 'staff', label: 'พนักงาน (Staff)', desc: 'ใช้งานหน้าเคาน์เตอร์ Check-in ตามสาขาที่กำหนด', badgeClass: 'bg-amber-100 text-amber-800 border-amber-300' },
   { value: 'housekeeper', label: 'แม่บ้าน (Housekeeper)', desc: 'อัปเดตสถานะทำความสะอาดห้องพัก', badgeClass: 'bg-teal-100 text-teal-800 border-teal-300' },
 ];
@@ -359,7 +359,10 @@ export default function StaffSettings() {
           <h2 className="text-xl font-bold text-slate-800">จัดการผู้ใช้งาน &amp; สิทธิ์การเข้าถึง</h2>
           {actorRole !== 'admin' && (
             <p className="text-xs text-amber-700 font-semibold mt-0.5">
-              🛡️ สิทธิ์ของคุณ ({ROLE_LABELS[actorRole] || actorRole}): แสดงและจัดการได้เฉพาะผู้ใช้งานระดับที่ต่ำกว่าตนเองเท่านั้น (ระดับเดียวกันและระดับสูงกว่าจะถูกซ่อน)
+              🛡️ สิทธิ์ของคุณ ({ROLE_LABELS[actorRole] || actorRole}):{' '}
+              {actorRole === 'supervisor'
+                ? 'แสดงและจัดการเพิ่ม/แก้ไข/ลบ/ปรับสิทธิ์ได้เฉพาะระดับ พนักงาน (Staff) จนถึง แม่บ้าน (Housekeeper) เท่านั้น (ไม่สามารถเห็นหรือกำหนดสิทธิ์ระดับผู้ตรวจสอบ/ผู้บริหารขึ้นไปได้)'
+                : 'แสดงและจัดการได้เฉพาะผู้ใช้งานระดับที่ต่ำกว่าตนเองเท่านั้น (ระดับเดียวกันและระดับสูงกว่าจะถูกซ่อน)'}
             </p>
           )}
         </div>
@@ -557,19 +560,30 @@ export default function StaffSettings() {
                   <div className="space-y-1.5">
                     <div className="text-[11px] font-black text-indigo-800">📊 แท็บในหน้า Audit &amp; รายงาน</div>
                     <div className="grid grid-cols-1 gap-1.5">
-                      {PERMISSION_LABELS.filter((p) => p.group === 'audit').map((p) => (
-                        <label key={p.key} className="flex items-center gap-2 bg-white px-2.5 py-1.5 rounded-lg border border-slate-200 cursor-pointer text-xs">
-                          <input
-                            type="checkbox"
-                            checked={Boolean(formPerms[p.key])}
-                            onChange={(e) => setFormPerms((prev) => ({ ...prev, [p.key]: e.target.checked }))}
-                            className="w-4 h-4 accent-indigo-600"
-                          />
-                          <span className={`font-bold ${formPerms[p.key] ? 'text-slate-900' : 'text-slate-400 line-through'}`}>
-                            {p.label}
-                          </span>
-                        </label>
-                      ))}
+                      {PERMISSION_LABELS.filter((p) => p.group === 'audit').map((p) => {
+                        const lockedForSup = formData.role === 'supervisor' && (p.key === 'auditConsolidation' || p.key === 'auditDaily');
+                        const checkedVal = formData.role === 'supervisor' && p.key === 'auditConsolidation'
+                          ? false
+                          : formData.role === 'supervisor' && p.key === 'auditDaily'
+                          ? true
+                          : Boolean(formPerms[p.key]);
+                        return (
+                          <label key={p.key} className={`flex items-center gap-2 bg-white px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs ${lockedForSup ? 'opacity-65 cursor-not-allowed' : 'cursor-pointer'}`}>
+                            <input
+                              type="checkbox"
+                              disabled={lockedForSup}
+                              checked={checkedVal}
+                              onChange={(e) => setFormPerms((prev) => ({ ...prev, [p.key]: e.target.checked }))}
+                              className="w-4 h-4 accent-indigo-600"
+                            />
+                            <span className={`font-bold ${checkedVal ? 'text-slate-900' : 'text-slate-400 line-through'}`}>
+                              {p.label}
+                              {formData.role === 'supervisor' && p.key === 'auditDaily' && ' (เฉพาะตารางเช็คอิน)'}
+                              {formData.role === 'supervisor' && p.key === 'auditConsolidation' && ' (ปิดตามนโยบาย)'}
+                            </span>
+                          </label>
+                        );
+                      })}
                     </div>
                   </div>
 
@@ -577,19 +591,30 @@ export default function StaffSettings() {
                   <div className="space-y-1.5">
                     <div className="text-[11px] font-black text-emerald-800">🖥️ หน้าการทำงานและการจัดการผู้ใช้งาน</div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-                      {PERMISSION_LABELS.filter((p) => p.group !== 'audit').map((p) => (
-                        <label key={p.key} className="flex items-center gap-2 bg-white px-2.5 py-1.5 rounded-lg border border-slate-200 cursor-pointer text-[11px]">
-                          <input
-                            type="checkbox"
-                            checked={Boolean(formPerms[p.key])}
-                            onChange={(e) => setFormPerms((prev) => ({ ...prev, [p.key]: e.target.checked }))}
-                            className="w-3.5 h-3.5 accent-emerald-600"
-                          />
-                          <span className={`font-bold ${formPerms[p.key] ? 'text-slate-900' : 'text-slate-400'}`}>
-                            {p.label}
-                          </span>
-                        </label>
-                      ))}
+                      {PERMISSION_LABELS.filter((p) => p.group !== 'audit').map((p) => {
+                        const lockedOffForSup =
+                          formData.role === 'supervisor' &&
+                          (p.key === 'pageBookings' || p.key === 'pageSmartPricing' || p.key === 'pageSettingsSystem');
+                        const lockedOnForSup =
+                          formData.role === 'supervisor' &&
+                          (p.key === 'pageCheckin' || p.key === 'pageEnergy' || p.key === 'pageActivityLog' || p.key === 'pageSettingsUsers');
+                        const locked = lockedOffForSup || lockedOnForSup;
+                        const checkedVal = lockedOffForSup ? false : lockedOnForSup ? true : Boolean(formPerms[p.key]);
+                        return (
+                          <label key={p.key} className={`flex items-center gap-2 bg-white px-2.5 py-1.5 rounded-lg border border-slate-200 text-[11px] ${locked ? 'opacity-65 cursor-not-allowed' : 'cursor-pointer'}`}>
+                            <input
+                              type="checkbox"
+                              disabled={locked}
+                              checked={checkedVal}
+                              onChange={(e) => setFormPerms((prev) => ({ ...prev, [p.key]: e.target.checked }))}
+                              className="w-3.5 h-3.5 accent-emerald-600"
+                            />
+                            <span className={`font-bold ${checkedVal ? 'text-slate-900' : 'text-slate-400 line-through'}`}>
+                              {p.label}
+                            </span>
+                          </label>
+                        );
+                      })}
                     </div>
                   </div>
                 </div>
