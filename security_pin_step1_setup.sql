@@ -269,8 +269,8 @@ as $$
   select case lower(coalesce(p_role, 'staff'))
     when 'admin' then 100
     when 'manager' then 80
+    when 'executive' then 70
     when 'supervisor' then 60
-    when 'executive' then 50
     when 'staff' then 20
     when 'housekeeper' then 10
     else 20

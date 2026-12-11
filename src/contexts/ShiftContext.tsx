@@ -251,13 +251,17 @@ export const ShiftProvider = ({ children }: { children: React.ReactNode }) => {
         shift_location: metaMap[s.id]?.shift_location || inferShiftLocation(s.staff_name, null),
       }));
 
-      // กรองกะที่ผู้ใช้งานคนนี้มีสิทธิ์เข้าถึง
-      const isMgr = parsedUser?.role === 'admin' || parsedUser?.role === 'manager';
+      // กรองกะที่ผู้ใช้งานคนนี้มีสิทธิ์เข้าถึง (ผู้ดูแล/ผู้ตรวจสอบเข้าถึงกะทุกสาขาได้เหมือนผู้จัดการ/แอดมิน)
+      const isMgr =
+        parsedUser?.role === 'admin' ||
+        parsedUser?.role === 'manager' ||
+        parsedUser?.role === 'supervisor';
       const userLocs = parsedUser?.locations || [];
-      const userPrimaryLoc =
-        parsedUser?.primary_location ||
-        userLocs[0] ||
-        inferShiftLocation(parsedUser?.name, null, userLocs);
+      const userPrimaryLoc = isMgr
+        ? null
+        : parsedUser?.primary_location ||
+          userLocs[0] ||
+          inferShiftLocation(parsedUser?.name, null, userLocs);
 
       const accessibleShifts = isMgr
         ? enrichedList

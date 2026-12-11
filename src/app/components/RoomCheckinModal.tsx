@@ -13,7 +13,7 @@ import SlipScanResultBox, { recordUsedSlipRef, scanSlipFile } from "./SlipScanRe
 import { SlipScanResult } from "@/lib/thaiSlip";
 import { useShift } from "@/contexts/ShiftContext";
 import { logActivity, fetchActivityLogs, ActivityLogEntry, ACTIVITY_ACTION_LABELS } from "@/lib/activityLog";
-import { verifyManagerPinRpc } from "@/lib/staffAuth";
+import { verifyCheckinApproverPin } from "@/lib/cashHandover";
 import {
   fetchStayoverMap,
   logHousekeepingAction,
@@ -964,10 +964,10 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
     if (!extrasPin) return;
     setLoading(true);
     setExtrasPinError('');
-    const staffData = await verifyManagerPinRpc(extrasPin);
+    const staffData = await verifyCheckinApproverPin(extrasPin);
     setLoading(false);
     if (!staffData) {
-      setExtrasPinError('รหัส PIN ไม่ถูกต้อง หรือไม่มีสิทธิ์ (ต้องเป็น Admin/Manager)');
+      setExtrasPinError('รหัส PIN ไม่ถูกต้อง หรือไม่มีสิทธิ์ (ต้องเป็น Admin/Manager/ผู้ตรวจสอบ)');
       return;
     }
     setShowExtrasPinPrompt(false);
@@ -3067,10 +3067,10 @@ export default function RoomCheckinModal({ room, allRooms = [], dateOffset, onCl
     if (!voidPin) return;
     setLoading(true);
     setVoidError('');
-    const staffData = await verifyManagerPinRpc(voidPin);
+    const staffData = await verifyCheckinApproverPin(voidPin);
     setLoading(false);
     if (!staffData) {
-      setVoidError('รหัส PIN ไม่ถูกต้อง หรือไม่มีสิทธิ์ (ต้องเป็น Admin/Manager)');
+      setVoidError('รหัส PIN ไม่ถูกต้อง หรือไม่มีสิทธิ์ (ต้องเป็น Admin/Manager/ผู้ตรวจสอบ)');
       return;
     }
     // Success

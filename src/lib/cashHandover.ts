@@ -375,7 +375,7 @@ export async function markLastClosedDrawerConsumed(
     );
 }
 
-/** ตรวจ PIN ผู้จัดการ/แอดมินผ่าน RPC ฝั่งเซิร์ฟเวอร์ (ไม่อ่านตาราง staff โดยตรง) */
+/** ตรวจ PIN ผู้จัดการ/แอดมินผ่าน RPC ฝั่งเซิร์ฟเวอร์ (สำหรับยืนยันส่งเงินสด / รายงานการเงิน / เติมเงิน) */
 export async function verifyManagerPin(pin: string): Promise<{ name: string; role: string } | null> {
   const clean = String(pin || "").trim();
   if (!clean) return null;
@@ -384,5 +384,17 @@ export async function verifyManagerPin(pin: string): Promise<{ name: string; rol
   const row = data as { name?: string; role?: string };
   const role = String(row.role || "").toLowerCase();
   if (role !== "admin" && role !== "manager") return null;
+  return { name: String(row.name || role), role };
+}
+
+/** ตรวจ PIN ผู้มีสิทธิ์แก้ไขรายการหน้า Check-in / บิลห้องพักผ่าน RPC (Admin / Manager / Supervisor) */
+export async function verifyCheckinApproverPin(pin: string): Promise<{ name: string; role: string } | null> {
+  const clean = String(pin || "").trim();
+  if (!clean) return null;
+  const { data, error } = await supabase.rpc("find_staff_by_pin", { p_pin: clean });
+  if (error || !data || typeof data !== "object") return null;
+  const row = data as { name?: string; role?: string };
+  const role = String(row.role || "").toLowerCase();
+  if (role !== "admin" && role !== "manager" && role !== "supervisor") return null;
   return { name: String(row.name || role), role };
 }

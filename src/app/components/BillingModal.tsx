@@ -4,7 +4,7 @@ import { useShift } from '@/contexts/ShiftContext';
 import { useSimulatedTime } from '@/contexts/SimulatedTimeContext';
 import { computeDeposit } from '@/lib/depositMath';
 import { logActivity } from '@/lib/activityLog';
-import { verifyManagerPinRpc } from '@/lib/staffAuth';
+import { verifyCheckinApproverPin } from '@/lib/cashHandover';
 import FolioReceiptModal from './FolioReceiptModal';
 import TransferTimePicker, { formatDateTimeLocal } from './TransferTimePicker';
 import SlipScanResultBox, { recordUsedSlipRef, scanSlipFile } from './SlipScanResultBox';
@@ -895,10 +895,10 @@ export default function BillingModal({ roomId, roomNo, bookingId, onClose, onSuc
     if (!roomPin) return;
     setLoading(true);
     setRoomPinError('');
-    const staffData = await verifyManagerPinRpc(roomPin);
+    const staffData = await verifyCheckinApproverPin(roomPin);
     setLoading(false);
     if (!staffData) {
-      setRoomPinError('รหัส PIN ไม่ถูกต้อง หรือไม่มีสิทธิ์ (ต้องเป็น Admin/Manager)');
+      setRoomPinError('รหัส PIN ไม่ถูกต้อง หรือไม่มีสิทธิ์ (ต้องเป็น Admin/Manager/ผู้ตรวจสอบ)');
       return;
     }
     setShowRoomPinPrompt(false);
@@ -1180,11 +1180,11 @@ export default function BillingModal({ roomId, roomNo, bookingId, onClose, onSuc
     }
     setLoading(true);
     setCancelExtraError('');
-    const staffData = await verifyManagerPinRpc(cancelExtraPin);
+    const staffData = await verifyCheckinApproverPin(cancelExtraPin);
 
     if (!staffData) {
       setLoading(false);
-      setCancelExtraError('รหัส PIN ไม่ถูกต้อง หรือไม่มีสิทธิ์ (ต้องเป็น Admin/Manager)');
+      setCancelExtraError('รหัส PIN ไม่ถูกต้อง หรือไม่มีสิทธิ์ (ต้องเป็น Admin/Manager/ผู้ตรวจสอบ)');
       return;
     }
 

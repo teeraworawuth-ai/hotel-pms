@@ -24,7 +24,7 @@ import {
   updateStayoverRoom,
 } from "@/lib/housekeeping";
 import { setStoredPreviewViewRole, usePreviewViewRole } from "@/lib/viewAs";
-import { verifyManagerPinRpc } from "@/lib/staffAuth";
+import { verifyCheckinApproverPin, verifyManagerPin } from "@/lib/cashHandover";
 import { useSimulatedTime } from "@/contexts/SimulatedTimeContext";
 import { useShift } from "@/contexts/ShiftContext";
 import ShiftManager from "@/app/components/ShiftManager";
@@ -1072,11 +1072,18 @@ export default function CheckinPage() {
     setAdminPinError("");
 
     try {
-      const staffData = await verifyManagerPinRpc(adminPin.trim());
+      const staffData =
+        adminActionModal === "force_close_day"
+          ? await verifyCheckinApproverPin(adminPin.trim())
+          : await verifyManagerPin(adminPin.trim());
 
       if (!staffData) {
         setAdminActionLoading(false);
-        setAdminPinError("รหัส PIN ไม่ถูกต้อง หรือไม่มีสิทธิ์ (ต้องเป็น Admin/Manager เท่านั้น)");
+        setAdminPinError(
+          adminActionModal === "force_close_day"
+            ? "รหัส PIN ไม่ถูกต้อง หรือไม่มีสิทธิ์ (ต้องเป็น Admin/Manager/ผู้ตรวจสอบ)"
+            : "รหัส PIN ไม่ถูกต้อง หรือไม่มีสิทธิ์ (ต้องเป็น Admin/Manager เท่านั้น)"
+        );
         return;
       }
       const authorizedName = staffData.name;
