@@ -1689,12 +1689,12 @@ export default function FinancialReportType2View({
         }
         #a4-financial-report-sheet table.audit-table th.boundary-col-2-prev,
         #a4-financial-report-sheet table.audit-table td.boundary-col-2-prev,
-        #a4-financial-report-sheet table.audit-table tbody tr:not(.section-row) td:nth-last-child(7) {
+        #a4-financial-report-sheet table.audit-table tbody tr:not(.section-row):not(.anomaly-merged-row) td:nth-last-child(7) {
           border-right: 2px solid #1e293b !important;
         }
         #a4-financial-report-sheet table.audit-table th.boundary-col-2,
         #a4-financial-report-sheet table.audit-table td.boundary-col-2,
-        #a4-financial-report-sheet table.audit-table tbody tr:not(.section-row) td:nth-last-child(6) {
+        #a4-financial-report-sheet table.audit-table tbody tr:not(.section-row):not(.anomaly-merged-row) td:nth-last-child(6) {
           border-left: 2px solid #1e293b !important;
         }
         #a4-financial-report-sheet table.audit-table tbody tr:not(.section-row) td:nth-last-child(4) {
@@ -1816,12 +1816,12 @@ export default function FinancialReportType2View({
           }
           #a4-financial-report-sheet table.audit-table th.boundary-col-2-prev,
           #a4-financial-report-sheet table.audit-table td.boundary-col-2-prev,
-          #a4-financial-report-sheet table.audit-table tbody tr:not(.section-row) td:nth-last-child(7) {
+          #a4-financial-report-sheet table.audit-table tbody tr:not(.section-row):not(.anomaly-merged-row) td:nth-last-child(7) {
             border-right: 2px solid #1e293b !important;
           }
           #a4-financial-report-sheet table.audit-table th.boundary-col-2,
           #a4-financial-report-sheet table.audit-table td.boundary-col-2,
-          #a4-financial-report-sheet table.audit-table tbody tr:not(.section-row) td:nth-last-child(6) {
+          #a4-financial-report-sheet table.audit-table tbody tr:not(.section-row):not(.anomaly-merged-row) td:nth-last-child(6) {
             border-left: 2px solid #1e293b !important;
           }
           #a4-financial-report-sheet table.audit-table th,
@@ -3670,6 +3670,18 @@ export default function FinancialReportType2View({
                         if (r.kind === "anomaly" && !r.roomRate) {
                           const isRevNormal = r.anomalyReviewStatus === "normal";
                           const isRevFraud = r.anomalyReviewStatus === "fraud";
+                          const isReviewed = isRevNormal || isRevFraud;
+                          const reasonFirstLine = String(r.anomalyReviewReason || "")
+                            .split(/\r?\n/)[0]
+                            .trim();
+                          const mergedHeadline = isRevFraud
+                            ? reasonFirstLine
+                              ? `🚨 ทุจริต: ${reasonFirstLine}`
+                              : "🚨 พบทุจริต"
+                            : reasonFirstLine
+                            ? `ปกติ: ${reasonFirstLine}`
+                            : "ตรวจสอบแล้ว (ปกติ)";
+                          const canOpenAnomaly = !isProto && Boolean(onClickAnomalyCheck) && Boolean(r.anomalyRoomId);
                           const revTooltip = isRevFraud
                             ? `ตรวจแล้ว (ทุจริต): ${r.anomalyReviewReason || "-"}`
                             : isRevNormal
@@ -3686,6 +3698,8 @@ export default function FinancialReportType2View({
                               title={revTooltip}
                               onClick={() => canEditReport && !isProto && onClickEditRow?.(r)}
                               className={`${rowToneClass} font-bold text-rose-950 item-anomaly ${
+                                isReviewed ? "anomaly-merged-row " : ""
+                              }${
                                 canEditReport && !isProto ? "cursor-pointer hover:bg-rose-300/80" : ""
                               }`}
                             >
@@ -3693,27 +3707,52 @@ export default function FinancialReportType2View({
                               <td className="text-right pr-1.5 font-black text-rose-950">{r.checkInLabel}</td>
                               <td className="text-center font-black text-rose-950">{r.roomNo}</td>
                               <td className="text-center text-rose-800 boundary-col-1-prev">{r.staffName}</td>
-                              <td className="text-center text-rose-800 boundary-col-1">
-                                {renderAuditTrail(`row_${r.id}_roomRate`)}
-                              </td>
-                              <td className="text-center text-rose-800">
-                                {renderAuditTrail(`row_${r.id}_adjust`)}
-                              </td>
-                              <td className="text-center text-rose-800">
-                                {renderAuditTrail(`row_${r.id}_extra`)}
-                              </td>
-                              <td className="text-center text-rose-800">
-                                {renderAuditTrail(`row_${r.id}_minibar`)}
-                              </td>
-                              <td className="text-center text-rose-800 font-black boundary-col-2-prev">
-                                {renderAuditTrail(`row_${r.id}_totalCharge`)}
-                              </td>
-                              <td className="text-center text-rose-800 boundary-col-2">
-                                {renderAuditTrail(`row_${r.id}_cash`)}
-                              </td>
-                              <td className="text-center text-rose-800">
-                                {renderAuditTrail(`row_${r.id}_transfer`)}
-                              </td>
+                              {isReviewed ? (
+                                <td
+                                  colSpan={7}
+                                  className={`boundary-col-1 text-center px-2 overflow-hidden ${
+                                    isRevFraud ? "text-rose-950 font-black" : "text-emerald-900 font-extrabold"
+                                  } ${canOpenAnomaly ? "cursor-pointer hover:underline" : ""}`}
+                                  style={{ borderLeft: "2px solid #1e293b", borderRight: "2px solid #312e81" }}
+                                  title={
+                                    canOpenAnomaly
+                                      ? `${revTooltip} — คลิกเพื่อดูกราฟและรายละเอียด`
+                                      : revTooltip
+                                  }
+                                  onClick={(e) => {
+                                    if (canOpenAnomaly) {
+                                      e.stopPropagation();
+                                      onClickAnomalyCheck?.(r);
+                                    }
+                                  }}
+                                >
+                                  <div className="w-full truncate leading-tight">{mergedHeadline}</div>
+                                </td>
+                              ) : (
+                                <>
+                                  <td className="text-center text-rose-800 boundary-col-1">
+                                    {renderAuditTrail(`row_${r.id}_roomRate`)}
+                                  </td>
+                                  <td className="text-center text-rose-800">
+                                    {renderAuditTrail(`row_${r.id}_adjust`)}
+                                  </td>
+                                  <td className="text-center text-rose-800">
+                                    {renderAuditTrail(`row_${r.id}_extra`)}
+                                  </td>
+                                  <td className="text-center text-rose-800">
+                                    {renderAuditTrail(`row_${r.id}_minibar`)}
+                                  </td>
+                                  <td className="text-center text-rose-800 font-black boundary-col-2-prev">
+                                    {renderAuditTrail(`row_${r.id}_totalCharge`)}
+                                  </td>
+                                  <td className="text-center text-rose-800 boundary-col-2">
+                                    {renderAuditTrail(`row_${r.id}_cash`)}
+                                  </td>
+                                  <td className="text-center text-rose-800">
+                                    {renderAuditTrail(`row_${r.id}_transfer`)}
+                                  </td>
+                                </>
+                              )}
                               <td className="text-center text-rose-800"></td>
                               <td className="text-center text-rose-800"></td>
                               <td
