@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useEffect, useRef } from "react";
+import Link from "next/link";
 import { supabase } from "@/lib/supabase";
 import { renderIcon } from "../components/RoomIcons";
 import RoomCheckinModal from "@/app/components/RoomCheckinModal";
@@ -328,7 +329,7 @@ export default function CheckinPage() {
     }
 
     if (room.status === 'dirty' || room.status === 'cleaning') {
-      if (!actualIsSupervisorOrAbove && isStaff && !authUser?.can_clean && !activeShift?.can_clean) {
+      if (!actualIsSupervisorOrAbove && isStaff && !(currentUser ? currentUser.can_clean : (authUser?.can_clean || activeShift?.can_clean))) {
         if (dateOffset === 0 && !room.incoming_today) {
           setSelectedRoom(room);
           return;
@@ -1389,6 +1390,13 @@ export default function CheckinPage() {
               )}
             </div>
             <div className="flex items-center gap-1.5">
+              <Link
+                href="/housekeeping"
+                className="flex items-center gap-1 px-2 py-1 text-[10.5px] font-bold rounded-lg border bg-teal-50 text-teal-800 border-teal-200 hover:bg-teal-100 transition-colors whitespace-nowrap"
+                title="เปิดหน้าจอแม่บ้านแบบกระชับสำหรับมือถือ"
+              >
+                📱 จอแม่บ้าน
+              </Link>
               <button
                 type="button"
                 onClick={toggleHkSound}
@@ -1774,19 +1782,28 @@ export default function CheckinPage() {
                     <span>{showUnpaidSummary ? "▲" : "▼"}</span>
                   </button>
                 )}
-                {(isHousekeeper || actualIsSupervisorOrAbove || authUser?.can_clean || activeShift?.can_clean) && dateOffset === 0 && (
-                  <button
-                    type="button"
-                    onClick={toggleHkSound}
-                    title="เปิด/ปิดเสียงกระดิ่งและสั่นแจ้งเตือนเมื่อมีห้องรอตรวจหรือห้องต้องรีบทำความสะอาด"
-                    className={`flex items-center gap-1 px-2 py-0.5 text-[10.5px] font-bold rounded-lg border transition-colors ${
-                      hkSoundEnabled
-                        ? 'bg-emerald-600 text-white border-emerald-600 shadow-2xs'
-                        : 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
-                    }`}
-                  >
-                    {hkSoundEnabled ? '🔔เสียงแจ้งเตือน' : '🔕เปิดเสียง'}
-                  </button>
+                {(isHousekeeper || actualIsSupervisorOrAbove || (currentUser ? currentUser.can_clean : (authUser?.can_clean || activeShift?.can_clean))) && dateOffset === 0 && (
+                  <>
+                    <Link
+                      href="/housekeeping"
+                      className="flex items-center gap-1 px-2 py-0.5 text-[10.5px] font-bold rounded-lg border bg-teal-50 text-teal-800 border-teal-200 hover:bg-teal-100 transition-colors whitespace-nowrap"
+                      title="เปิดหน้าจอแม่บ้านแบบกระชับสำหรับมือถือ"
+                    >
+                      📱จอแม่บ้าน
+                    </Link>
+                    <button
+                      type="button"
+                      onClick={toggleHkSound}
+                      title="เปิด/ปิดเสียงกระดิ่งและสั่นแจ้งเตือนเมื่อมีห้องรอตรวจหรือห้องต้องรีบทำความสะอาด"
+                      className={`flex items-center gap-1 px-2 py-0.5 text-[10.5px] font-bold rounded-lg border transition-colors ${
+                        hkSoundEnabled
+                          ? 'bg-emerald-600 text-white border-emerald-600 shadow-2xs'
+                          : 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
+                      }`}
+                    >
+                      {hkSoundEnabled ? '🔔เสียงแจ้งเตือน' : '🔕เปิดเสียง'}
+                    </button>
+                  </>
                 )}
                 {isManagerOrAdmin && dateOffset === 0 && rooms.some(r => r.status === 'dirty') && (
                   <button 
@@ -1834,7 +1851,7 @@ export default function CheckinPage() {
                     <span className="bg-purple-600 text-white text-[10px] px-1.5 py-0.5 rounded">ส่งผลตรวจ</span>
                   </button>
                 ))}
-                {(isHousekeeper || authUser?.can_clean || activeShift?.can_clean) && !hkSoundEnabled && (
+                {(isHousekeeper || (currentUser ? currentUser.can_clean : (authUser?.can_clean || activeShift?.can_clean))) && !hkSoundEnabled && (
                   <button
                     type="button"
                     onClick={toggleHkSound}

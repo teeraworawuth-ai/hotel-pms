@@ -135,18 +135,16 @@ export default function Navbar() {
       </div>
     ) : null;
 
-  // ซ่อน Navbar ในหน้า /checkin เฉพาะ staff / housekeeper จริงๆ หรือตอนสวมมุมมองพนักงาน/แม่บ้าน
-  // และซ่อนในหน้า /housekeeping ตอนสวมมุมมอง (เพื่อไม่ให้แถบ Admin ซ้อนด้านล่าง — โดยยังแสดง PreviewBanner ด้านบนเสมอ!)
+  // ซ่อน Navbar ในหน้า /checkin และ /housekeeping สำหรับ staff / housekeeper จริงๆ หรือตอนสวมมุมมอง (โดยยังแสดง PreviewBanner ด้านบนเสมอ!)
   if (
     mounted &&
     userRole &&
-    ((pathname === "/checkin" &&
-      ((userRole !== "admin" &&
-        userRole !== "manager" &&
-        userRole !== "supervisor" &&
-        userRole !== "executive") ||
-        (canPreview && previewRole !== "actual"))) ||
-      (pathname === "/housekeeping" && canPreview && previewRole !== "actual"))
+    (pathname === "/checkin" || pathname === "/housekeeping") &&
+    ((userRole !== "admin" &&
+      userRole !== "manager" &&
+      userRole !== "supervisor" &&
+      userRole !== "executive") ||
+      (canPreview && previewRole !== "actual"))
   ) {
     return PreviewBanner;
   }

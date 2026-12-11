@@ -157,6 +157,7 @@ export const ShiftProvider = ({ children }: { children: React.ReactNode }) => {
       { data: locEodRows },
       { data: staffLocRow },
       { data: staffPrimRow },
+      { data: staffHkRow },
     ] = await Promise.all([
       supabase
         .from('shifts')
@@ -181,6 +182,11 @@ export const ShiftProvider = ({ children }: { children: React.ReactNode }) => {
         .select('value')
         .eq('key', 'staff_primary_locations')
         .maybeSingle(),
+      supabase
+        .from('system_settings')
+        .select('value')
+        .eq('key', 'staff_housekeeping')
+        .maybeSingle(),
     ]);
 
     if (eodRows) {
@@ -199,10 +205,17 @@ export const ShiftProvider = ({ children }: { children: React.ReactNode }) => {
           latestLocs[0] ||
           parsedUser.primary_location ||
           inferShiftLocation(parsedUser.name, null, latestLocs);
+        const latestCanClean =
+          parsedUser.role === 'housekeeper'
+            ? true
+            : staffHkRow?.value && typeof staffHkRow.value === 'object'
+            ? Boolean((staffHkRow.value as Record<string, boolean>)[parsedUser.id])
+            : Boolean(parsedUser.can_clean);
         parsedUser = {
           ...parsedUser,
           locations: latestLocs,
           primary_location: effectivePrim,
+          can_clean: latestCanClean,
         };
         try {
           localStorage.setItem('auth_user', JSON.stringify(parsedUser));

@@ -663,6 +663,14 @@ export default function StaffSettings() {
                                 รอง: {sec}
                               </span>
                             ))}
+                            {cleanFlags[staff.id] && (
+                              <span
+                                title="อนุญาตให้กดอัปเดตสถานะห้องรอทำ/กำลังทำความสะอาด และเปิดจอแม่บ้านได้"
+                                className="inline-flex items-center gap-1 bg-teal-50 text-teal-800 border border-teal-300 px-2 py-0.5 rounded-lg text-xs font-black"
+                              >
+                                🧹 +แม่บ้าน
+                              </span>
+                            )}
                           </div>
                         ) : (
                           <span className="text-red-400 font-bold">ยังไม่กำหนด (มองไม่เห็นห้อง)</span>

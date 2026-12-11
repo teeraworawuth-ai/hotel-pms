@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState, useRef, useCallback } from "react";
+import Link from "next/link";
 import { supabase } from "@/lib/supabase";
 import { PrimaryRoomType } from "@/lib/earlyCheckin";
 import {
@@ -338,6 +339,12 @@ export default function HousekeepingPage() {
         <header className="text-center space-y-2">
           <h1 className="text-2xl font-black text-slate-800">จัดการทำความสะอาด 🧹</h1>
           <div className="flex items-center justify-center gap-2 flex-wrap">
+            <Link
+              href="/checkin"
+              className="text-xs font-black bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 px-2.5 py-1 rounded-full text-indigo-800 transition-colors"
+            >
+              🚪 กลับหน้า Check-in
+            </Link>
             {staffName && (
               <span className="text-xs font-bold bg-white border border-slate-200 px-2.5 py-1 rounded-full text-slate-700">
                 👤 {staffName}

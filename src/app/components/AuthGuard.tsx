@@ -80,10 +80,13 @@ export default function AuthGuard({ children }: { children: React.ReactNode }) {
             } catch {}
           }
           setUser(normalizedUser);
-          // ผู้ใช้งานระดับ staff / housekeeper เข้าได้เฉพาะหน้า Check-in
+          // ผู้ใช้งานระดับ staff / housekeeper เข้าหน้า /checkin ได้ และหากเป็นแม่บ้านหรือพนักงานที่เปิดสิทธิ์ can_clean ให้เข้า /housekeeping ได้ด้วย
+          const canOpenHousekeeping =
+            normalizedRole === 'housekeeper' || (normalizedRole === 'staff' && Boolean(normalizedUser.can_clean));
           if (
             (normalizedRole === 'staff' || normalizedRole === 'housekeeper') &&
-            !window.location.pathname.startsWith('/checkin')
+            !window.location.pathname.startsWith('/checkin') &&
+            !(canOpenHousekeeping && window.location.pathname.startsWith('/housekeeping'))
           ) {
             setLoading(false);
             window.location.replace('/checkin');
